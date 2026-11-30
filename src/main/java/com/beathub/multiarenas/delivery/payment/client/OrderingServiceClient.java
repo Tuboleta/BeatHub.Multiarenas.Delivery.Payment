@@ -161,4 +161,27 @@ public class OrderingServiceClient {
                     ex.getMessage());
         }
     }
+
+    public void syncDaviviendaDiscount(Long pedidoId, boolean esDavivienda, String authToken) {
+        if (pedidoId == null) {
+            return;
+        }
+        String url = orderingServiceUrl + "/pedidos/" + pedidoId + "/descuento-davivienda?esDavivienda="
+                + esDavivienda;
+
+        try {
+            RestClient.RequestHeadersSpec<?> req = restClientBuilder.build()
+                    .patch()
+                    .uri(url)
+                    .accept(MediaType.APPLICATION_JSON)
+                    .header("Authorization", resolveAuthToken(authToken));
+
+            req.retrieve().toBodilessEntity();
+            log.info("Sincronizado descuento Davivienda (esDavivienda={}) en Ordering para pedido {}", esDavivienda,
+                    pedidoId);
+        } catch (Exception ex) {
+            log.warn("No se pudo sincronizar descuento Davivienda (esDavivienda={}) en Ordering para pedido {}: {}",
+                    esDavivienda, pedidoId, ex.getMessage());
+        }
+    }
 }

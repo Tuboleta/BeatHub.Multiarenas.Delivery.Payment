@@ -112,6 +112,17 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedidoInfo, request.getPedidoIds());
+                BigDecimal descuentoPrevioOrdering = calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds());
+                if (!mpAccount.isDavivienda() && descuentoPrevioOrdering.compareTo(BigDecimal.ZERO) > 0) {
+                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga por cuenta STANDARD
+                    BigDecimal valorBrutoRestaurado = valorTotalOficial.add(descuentoPrevioOrdering)
+                            .setScale(2, RoundingMode.HALF_UP);
+                    log.info(
+                            "[MercadoPago STANDARD] Pedido #{} tenía descuento Davivienda previo ({}) en Ordering. Restaurando valor bruto sin descuento: {} -> {}",
+                            request.getPedidoId(), descuentoPrevioOrdering, valorTotalOficial, valorBrutoRestaurado);
+                    valorTotalOficial = valorBrutoRestaurado;
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn("[BU-03] Monto manipulado por el cliente en MP ({}). Reemplazado por oficial: {}",
                             request.getMonto(), valorTotalOficial);
@@ -182,24 +193,20 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             BigDecimal discountFactor = discountPct.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP);
             BigDecimal discountAmount = subtotalProductos.multiply(discountFactor).setScale(2, RoundingMode.HALF_UP);
 
-            BigDecimal descuentoEnOrdering = (pedidoInfo != null && pedidoInfo.getDescuentoTotal() != null)
-                    ? pedidoInfo.getDescuentoTotal()
+            BigDecimal descuentoEnOrdering = (pedidoInfo != null)
+                    ? calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds())
                     : BigDecimal.ZERO;
-            if (pedidoInfo != null && pedidoInfo.getSubpedidos() != null) {
-                for (var s : pedidoInfo.getSubpedidos()) {
-                    if (s.getDescuentoTotal() != null) {
-                        descuentoEnOrdering = descuentoEnOrdering.add(s.getDescuentoTotal());
-                    }
-                }
-            }
 
             BigDecimal chargeAmount;
             if (descuentoEnOrdering.compareTo(BigDecimal.ZERO) > 0) {
                 // Ordering ya aplicó el descuento Davivienda al valorTotal del pedido
                 chargeAmount = request.getMonto();
             } else {
-                // El pedido viene con valor bruto; aplicar el descuento promocional
+                // El pedido viene con valor bruto; aplicar el descuento promocional y sincronizar en Ordering
                 chargeAmount = request.getMonto().subtract(discountAmount).setScale(2, RoundingMode.HALF_UP);
+                if (request.getPedidoId() != null && request.getGrupoPagoUsuarioId() == null) {
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), true, null);
+                }
             }
 
             log.info(
@@ -2469,6 +2476,37 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
         }
         return total;
+    }
+
+    private BigDecimal calcularDescuentoTotalOrdering(PedidoClientResponse pedidoInfo, List<Long> pedidoIds) {
+        if (pedidoInfo == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal descuento = pedidoInfo.getDescuentoTotal() != null ? pedidoInfo.getDescuentoTotal() : BigDecimal.ZERO;
+        if (pedidoInfo.getSubpedidos() != null && !pedidoInfo.getSubpedidos().isEmpty()) {
+            for (PedidoClientResponse sub : pedidoInfo.getSubpedidos()) {
+                if (sub.getDescuentoTotal() != null && sub.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                    descuento = descuento.add(sub.getDescuentoTotal());
+                }
+            }
+        } else if (pedidoIds != null && !pedidoIds.isEmpty()) {
+            for (Long otroPedidoId : pedidoIds) {
+                if (otroPedidoId != null && !otroPedidoId.equals(pedidoInfo.getId())) {
+                    try {
+                        PedidoClientResponse otro = orderingClient.getPedido(otroPedidoId, null).orElse(null);
+                        if (otro != null && otro.getDescuentoTotal() != null
+                                && Objects.equals(otro.getUsuarioId(), pedidoInfo.getUsuarioId())
+                                && otro.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                            descuento = descuento.add(otro.getDescuentoTotal());
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[BU-03] No se pudo consultar el descuento del pedido hermano #{}: {}",
+                                otroPedidoId, ex.getMessage());
+                    }
+                }
+            }
+        }
+        return descuento;
     }
 
     private BigDecimal calcularSubtotalProductos(PedidoClientResponse pedidoInfo, List<Long> pedidoIds) {

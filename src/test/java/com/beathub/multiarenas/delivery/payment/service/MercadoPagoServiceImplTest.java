@@ -390,7 +390,8 @@ class MercadoPagoServiceImplTest {
 
                 assertNotNull(response);
                 assertEquals("MP-ORD-DAVI-10", response.getOrderId());
-                // Monto total era $100.000. Descuento 10% sobre productos ($80.000) = $8.000. Total a cobrar: $92.000
+                // Monto total era $100.000. Descuento 10% sobre productos ($80.000) = $8.000.
+                // Total a cobrar: $92.000
                 assertEquals(0, new BigDecimal("92000").compareTo(response.getMonto()));
 
                 ArgumentCaptor<MpOrderRequest> captor = ArgumentCaptor.forClass(MpOrderRequest.class);
@@ -411,5 +412,57 @@ class MercadoPagoServiceImplTest {
                 assertEquals("72000", items.get(0).getUnitPrice()); // 80.000 con 10% DCTO = 72.000
                 assertEquals("FEE-01", items.get(1).getExternalCode());
                 assertEquals("20000", items.get(1).getUnitPrice()); // Servicio completo sin descuento = 20.000
+        }
+
+        @Test
+        void initiateOrder_StandardAccountRevertsPreviousDaviviendaDiscount() {
+                InitPaymentRequest request = new InitPaymentRequest();
+                request.setPedidoId(201L);
+                request.setMonto(new BigDecimal("100000"));
+                request.setTipoPagoId(1);
+                request.setEsDescuentoDavivienda(false);
+                request.setCuenta("standard");
+
+                // Pedido previamente creado con Davivienda: productos $80.000 + servicio $20.000 - descuento $8.000 = $92.000
+                var mockPedido = new com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse();
+                mockPedido.setId(201L);
+                mockPedido.setValorTotal(new BigDecimal("92000.00"));
+                mockPedido.setCargoServicio(new BigDecimal("20000.00"));
+                mockPedido.setDescuentoTotal(new BigDecimal("8000.00"));
+                var item = new com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse.CarritoItemClientResponse();
+                item.setPrecioUnitario(new BigDecimal("80000.00"));
+                item.setCantidad(1);
+                item.setSubtotal(new BigDecimal("80000.00"));
+                mockPedido.setItems(java.util.List.of(item));
+
+                when(orderingClient.getPedido(eq(201L), any())).thenReturn(Optional.of(mockPedido));
+                when(pedidoPagoRepository.save(any(PedidoPago.class)))
+                                .thenAnswer(invocation -> invocation.getArgument(0));
+                when(pedidoPagoRepository.findByUsuarioId(anyLong())).thenReturn(Collections.emptyList());
+
+                MpOrderResponse mockResp = new MpOrderResponse();
+                mockResp.setId("MP-ORD-STD-REVERT");
+                mockResp.setCheckoutUrl("https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=std");
+                when(mercadoPagoClient.createOrder(any(MpOrderRequest.class), any(), any(), any(), any()))
+                                .thenReturn(mockResp);
+
+                var response = mercadoPagoService.initiateOrder(request, "1", 30L);
+
+                assertNotNull(response);
+                assertEquals("MP-ORD-STD-REVERT", response.getOrderId());
+                // Al pagar normal (STANDARD), debe restaurar el monto bruto ($92.000 + $8.000 = $100.000)
+                assertEquals(0, new BigDecimal("100000").compareTo(response.getMonto()));
+
+                verify(orderingClient).syncDaviviendaDiscount(eq(201L), eq(false), any());
+
+                ArgumentCaptor<MpOrderRequest> captor = ArgumentCaptor.forClass(MpOrderRequest.class);
+                ArgumentCaptor<com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount> accountCaptor = ArgumentCaptor
+                                .forClass(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.class);
+                verify(mercadoPagoClient).createOrder(captor.capture(), eq("1"), eq(30L), any(),
+                                accountCaptor.capture());
+
+                assertEquals("100000", captor.getValue().getTotalAmount());
+                assertEquals(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.STANDARD,
+                                accountCaptor.getValue());
         }
 }

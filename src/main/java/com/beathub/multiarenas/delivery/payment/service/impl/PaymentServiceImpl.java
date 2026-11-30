@@ -122,6 +122,13 @@ public class PaymentServiceImpl implements PaymentService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedido, request.getPedidoIds());
+                BigDecimal descuentoPrevio = calcularDescuentoTotalOrdering(pedido, request.getPedidoIds());
+                if (descuentoPrevio.compareTo(BigDecimal.ZERO) > 0) {
+                    valorTotalOficial = valorTotalOficial.add(descuentoPrevio).setScale(2, java.math.RoundingMode.HALF_UP);
+                    log.info("[Credibanco] Pedido #{} tenía descuento Davivienda previo ({}). Restaurando valor bruto: {}",
+                            request.getPedidoId(), descuentoPrevio, valorTotalOficial);
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn("[BU-03] Monto manipulado por el cliente ({}). Reemplazado por el valor oficial: {}",
                             request.getMonto(), valorTotalOficial);
@@ -911,6 +918,13 @@ public class PaymentServiceImpl implements PaymentService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedido, request.getPedidoIds());
+                BigDecimal descuentoPrevio = calcularDescuentoTotalOrdering(pedido, request.getPedidoIds());
+                if (descuentoPrevio.compareTo(BigDecimal.ZERO) > 0) {
+                    valorTotalOficial = valorTotalOficial.add(descuentoPrevio).setScale(2, java.math.RoundingMode.HALF_UP);
+                    log.info("[Credibanco] Pedido #{} tenía descuento Davivienda previo ({}). Restaurando valor bruto: {}",
+                            request.getPedidoId(), descuentoPrevio, valorTotalOficial);
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn(
                             "[BU-03] Monto manipulado por el cliente en Credibanco payWithToken ({}). Reemplazado por oficial: {}",
@@ -1891,6 +1905,40 @@ public class PaymentServiceImpl implements PaymentService {
                 }
             }
         }
-        return total;
+                return total;
+    }
+
+    private BigDecimal calcularDescuentoTotalOrdering(
+            com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse pedido, List<Long> pedidoIds) {
+        if (pedido == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal descuento = pedido.getDescuentoTotal() != null ? pedido.getDescuentoTotal() : BigDecimal.ZERO;
+        if (pedido.getSubpedidos() != null && !pedido.getSubpedidos().isEmpty()) {
+            for (com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse sub : pedido
+                    .getSubpedidos()) {
+                if (sub.getDescuentoTotal() != null && sub.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                    descuento = descuento.add(sub.getDescuentoTotal());
+                }
+            }
+        } else if (pedidoIds != null && !pedidoIds.isEmpty()) {
+            for (Long otroPedidoId : pedidoIds) {
+                if (otroPedidoId != null && !otroPedidoId.equals(pedido.getId())) {
+                    try {
+                        com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse otro = orderingClient
+                                .getPedido(otroPedidoId, null).orElse(null);
+                        if (otro != null && otro.getDescuentoTotal() != null
+                                && Objects.equals(otro.getUsuarioId(), pedido.getUsuarioId())
+                                && otro.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                            descuento = descuento.add(otro.getDescuentoTotal());
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[BU-03] No se pudo consultar descuento de pedido hermano #{}: {}",
+                                otroPedidoId, ex.getMessage());
+                    }
+                }
+            }
+        }
+        return descuento;
     }
 }

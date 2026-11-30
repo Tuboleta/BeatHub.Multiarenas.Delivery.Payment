@@ -160,7 +160,7 @@ class MercadoPagoWebhookSecurityTest {
                 .transactionAmount(new BigDecimal("1.00"))
                 .currencyId("COP")
                 .build();
-        when(mercadoPagoClient.getPayment(eq(dataId), any(), any())).thenReturn(pagoManipulado);
+        when(mercadoPagoClient.getPayment(eq(dataId), any(), any(), any())).thenReturn(pagoManipulado);
 
         assertDoesNotThrow(() ->
                 mercadoPagoService.processWebhook("{\"type\":\"payment\",\"data\":{\"id\":\"112233\"}}", header, reqId, dataId));

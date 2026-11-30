@@ -1768,7 +1768,6 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             throw new UnauthorizedException(lastEx != null ? lastEx.getMessage()
                     : "Firma del webhook inválida para todas las cuentas configuradas");
         }
-        validateWebhookSignature(secret, rawBody, xSignature, xRequestId, dataId);
 
         // 2. Extraer ID de la orden o pago
         String orderId = dataId;

@@ -88,6 +88,18 @@ spec:
               value: "https://delivery-api-stg.beat-hub.com/api/v1/payment/webhook/mercadopago"
             - name: MERCADOPAGO_STATEMENT_DESCRIPTOR
               value: "BiteUp DAVI"
+            - name: MERCADOPAGO_DAVIVIENDA_ACCESS_TOKEN
+              value: "APP_USR-6708702134475917-111812-3810d720d484bcd92e2c1ed886087b27-3842448908"
+            - name: MERCADOPAGO_DAVIVIENDA_PUBLIC_KEY
+              value: "APP_USR-a20188c3-35c6-484c-9e93-3cfd0b36728a"
+            - name: MERCADOPAGO_DAVIVIENDA_WEBHOOK_SECRET
+              value: "34d45eb6e81299f9a989cc69aba7989dfd739b28f628d68e7806151578bd5b1f"
+            - name: MERCADOPAGO_DAVIVIENDA_STATEMENT_DESCRIPTOR
+              value: "BiteUp DAVI"
+            - name: MERCADOPAGO_DAVIVIENDA_DISCOUNT_PERCENTAGE
+              value: "10"
+            - name: MERCADOPAGO_DAVIVIENDA_SANDBOX
+              value: "false"
             - name: PAYMENT_SONDA_ENABLED
               value: "false"
             - name: APP_AUDIT_ENABLED

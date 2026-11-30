@@ -7,6 +7,7 @@ import com.beathub.multiarenas.delivery.payment.client.OrderingServiceClient;
 import com.beathub.multiarenas.delivery.payment.client.dto.UserClientResponse;
 import com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse;
 import com.beathub.multiarenas.delivery.payment.client.dto.mercadopago.*;
+import com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount;
 import com.beathub.multiarenas.delivery.payment.config.MercadoPagoProperties;
 import com.beathub.multiarenas.delivery.payment.dto.request.*;
 import com.beathub.multiarenas.delivery.payment.dto.response.*;
@@ -28,6 +29,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -72,6 +74,18 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
     @Override
     @Transactional
     public PaymentInitResponse initiateOrder(InitPaymentRequest request, String arenaId, Long usuarioId) {
+        MercadoPagoAccount mpAccount = (request.isDaviviendaPromo()
+                || "davivienda".equalsIgnoreCase(request.getCuenta()))
+                        ? MercadoPagoAccount.DAVIVIENDA_10
+                        : MercadoPagoAccount.STANDARD;
+
+        if (mpAccount.isDavivienda()) {
+            if (!mercadoPagoProperties.getDavivienda().isConfigured()) {
+                throw new PaymentException(
+                        "La subcuenta de Mercado Pago para clientes Davivienda no se encuentra configurada en el servidor.");
+            }
+        }
+
         String referenciaPago = "MP-ORD-" + System.currentTimeMillis() + "-"
                 + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
 
@@ -111,6 +125,17 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedidoInfo, request.getPedidoIds());
+                BigDecimal descuentoPrevioOrdering = calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds());
+                if (!mpAccount.isDavivienda() && descuentoPrevioOrdering.compareTo(BigDecimal.ZERO) > 0) {
+                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga por cuenta STANDARD
+                    BigDecimal valorBrutoRestaurado = valorTotalOficial.add(descuentoPrevioOrdering)
+                            .setScale(2, RoundingMode.HALF_UP);
+                    log.info(
+                            "[MercadoPago STANDARD] Pedido #{} tenía descuento Davivienda previo ({}) en Ordering. Restaurando valor bruto sin descuento: {} -> {}",
+                            request.getPedidoId(), descuentoPrevioOrdering, valorTotalOficial, valorBrutoRestaurado);
+                    valorTotalOficial = valorBrutoRestaurado;
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn("[BU-03] Monto manipulado por el cliente en MP ({}). Reemplazado por oficial: {}",
                             request.getMonto(), valorTotalOficial);
@@ -172,6 +197,38 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
         }
 
+        if (mpAccount.isDavivienda()) {
+            BigDecimal subtotalProductos = (pedidoInfo != null)
+                    ? calcularSubtotalProductos(pedidoInfo, request.getPedidoIds())
+                    : request.getMonto();
+
+            BigDecimal discountPct = mercadoPagoProperties.getDaviviendaDiscountPercentage();
+            BigDecimal discountFactor = discountPct.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP);
+            BigDecimal discountAmount = subtotalProductos.multiply(discountFactor).setScale(2, RoundingMode.HALF_UP);
+
+            BigDecimal descuentoEnOrdering = (pedidoInfo != null)
+                    ? calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds())
+                    : BigDecimal.ZERO;
+
+            BigDecimal chargeAmount;
+            if (descuentoEnOrdering.compareTo(BigDecimal.ZERO) > 0) {
+                // Ordering ya aplicó el descuento Davivienda al valorTotal del pedido
+                chargeAmount = request.getMonto();
+            } else {
+                // El pedido viene con valor bruto; aplicar el descuento promocional y sincronizar en Ordering
+                chargeAmount = request.getMonto().subtract(discountAmount).setScale(2, RoundingMode.HALF_UP);
+                if (request.getPedidoId() != null && request.getGrupoPagoUsuarioId() == null) {
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), true, null);
+                }
+            }
+
+            log.info(
+                    "[MercadoPago Davivienda {}%] Pedido #{}: Monto base={}, Subtotal productos={}, Descuento (solo productos)={}, Descuento en Ordering={}, Total a cobrar={}",
+                    discountPct, request.getPedidoId(), request.getMonto(), subtotalProductos, discountAmount,
+                    descuentoEnOrdering, chargeAmount);
+            request.setMonto(chargeAmount);
+        }
+
         Map<String, Object> extraParams = request.getExtraParams() != null ? new HashMap<>(request.getExtraParams())
                 : new HashMap<>();
         String jsonParamsStr = null;
@@ -192,6 +249,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 .grupoPagoUsuario(grupoPagoUsuario)
                 .pasarelaId(PASARELA_MERCADOPAGO_ID)
                 .monto(request.getMonto())
+                .mpAccount(mpAccount.name())
                 .moneda(mercadoPagoProperties.getCurrency())
                 .referenciaPago(referenciaPago)
                 .jsonParams(jsonParamsStr)
@@ -529,6 +587,17 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 ? request.getMonto().setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
                 : request.getMonto().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
 
+        // Factor de descuento para productos cuando aplica promoción Davivienda (no
+        // afecta servicios ni cargos)
+        BigDecimal discountFactor = BigDecimal.ONE;
+        if (mpAccount.isDavivienda()) {
+            BigDecimal discountPct = mercadoPagoProperties.getDaviviendaDiscountPercentage();
+            if (discountPct != null && discountPct.compareTo(BigDecimal.ZERO) > 0) {
+                discountFactor = BigDecimal.ONE
+                        .subtract(discountPct.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP));
+            }
+        }
+
         if (esPagoGrupal) {
             String itemDescription = (request.getDescription() != null && !request.getDescription().isBlank())
                     ? request.getDescription()
@@ -543,18 +612,37 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     .unitPrice(formattedTotalAmount)
                     .build());
         } else if (request.getItems() != null && !request.getItems().isEmpty()) {
+            // Evaluar si los ítems de request ya vienen con descuento aplicado desde el
+            // cliente
+            BigDecimal sumItemsBrutos = BigDecimal.ZERO;
+            for (var it : request.getItems()) {
+                BigDecimal p = it.getUnitPrice() != null ? it.getUnitPrice() : BigDecimal.ZERO;
+                int q = it.getQuantity() != null && it.getQuantity() > 0 ? it.getQuantity() : 1;
+                sumItemsBrutos = sumItemsBrutos.add(p.multiply(BigDecimal.valueOf(q)));
+            }
+            boolean itemsYaTienenDescuento = mpAccount.isDavivienda()
+                    && sumItemsBrutos.compareTo(request.getMonto()) <= 0;
+
             for (int i = 0; i < request.getItems().size(); i++) {
                 var it = request.getItems().get(i);
                 BigDecimal unitPrice = it.getUnitPrice() != null ? it.getUnitPrice() : BigDecimal.ZERO;
-                String unitPriceStr = noDecimals
-                        ? unitPrice.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
-                        : unitPrice.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
-                String extCode = it.getExternalCode() != null && !it.getExternalCode().isBlank()
-                        ? it.getExternalCode()
-                        : "ITEM-" + (i + 1);
                 String catId = it.getCategoryId() != null && !it.getCategoryId().isBlank()
                         ? it.getCategoryId()
                         : "food_and_drink";
+                String extCode = it.getExternalCode() != null && !it.getExternalCode().isBlank()
+                        ? it.getExternalCode()
+                        : "ITEM-" + (i + 1);
+
+                // Aplicar descuento 10% únicamente a productos (excluyendo tarifas y servicios)
+                boolean esServicio = "services".equalsIgnoreCase(catId) || extCode.toUpperCase().startsWith("FEE");
+                if (mpAccount.isDavivienda() && !esServicio && !itemsYaTienenDescuento
+                        && discountFactor.compareTo(BigDecimal.ONE) < 0) {
+                    unitPrice = unitPrice.multiply(discountFactor);
+                }
+
+                String unitPriceStr = noDecimals
+                        ? unitPrice.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
+                        : unitPrice.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
 
                 mpItems.add(MpOrderRequest.Item.builder()
                         .externalCode(extCode)
@@ -582,6 +670,11 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
             for (var it : allOrderItems) {
                 BigDecimal unitPrice = it.getPrecioUnitario() != null ? it.getPrecioUnitario() : BigDecimal.ZERO;
+                // Descuento Davivienda sobre productos detallados
+                if (mpAccount.isDavivienda() && discountFactor.compareTo(BigDecimal.ONE) < 0) {
+                    unitPrice = unitPrice.multiply(discountFactor);
+                }
+
                 String unitPriceStr = noDecimals
                         ? unitPrice.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
                         : unitPrice.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
@@ -599,6 +692,35 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                         .categoryId(catId)
                         .quantity(it.getCantidad() != null && it.getCantidad() > 0 ? it.getCantidad() : 1)
                         .unitPrice(unitPriceStr)
+                        .build());
+            }
+        }
+
+        // Si el pedido tiene tarifa de servicio o cargos adicionales, incluirlos como
+        // ítem de servicio
+        if (pedidoInfo != null) {
+            BigDecimal totalCargoServicio = pedidoInfo.getCargoServicio() != null ? pedidoInfo.getCargoServicio()
+                    : BigDecimal.ZERO;
+            if (pedidoInfo.getSubpedidos() != null) {
+                for (var sub : pedidoInfo.getSubpedidos()) {
+                    if (sub.getCargoServicio() != null) {
+                        totalCargoServicio = totalCargoServicio.add(sub.getCargoServicio());
+                    }
+                }
+            }
+            boolean yaTieneServicio = mpItems.stream().anyMatch(it -> "services".equalsIgnoreCase(it.getCategoryId())
+                    || (it.getExternalCode() != null && it.getExternalCode().toUpperCase().startsWith("FEE")));
+            if (totalCargoServicio.compareTo(BigDecimal.ZERO) > 0 && !yaTieneServicio) {
+                String feeStr = noDecimals
+                        ? totalCargoServicio.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
+                        : totalCargoServicio.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
+                mpItems.add(MpOrderRequest.Item.builder()
+                        .externalCode("FEE-01")
+                        .title("Tarifa de servicio / Entrega")
+                        .description("Cargo por servicio y logística delivery")
+                        .categoryId("services")
+                        .quantity(1)
+                        .unitPrice(feeStr)
                         .build());
             }
         }
@@ -626,39 +748,83 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
 
             BigDecimal diff = request.getMonto().subtract(totalItemsSum);
-            if (diff.compareTo(BigDecimal.ZERO) > 0) {
-                String diffStr = noDecimals
-                        ? diff.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
-                        : diff.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
-                mpItems.add(MpOrderRequest.Item.builder()
-                        .externalCode("FEE-01")
-                        .title("Tarifa de servicio / Entrega")
-                        .description("Cargo por servicio y logística delivery")
-                        .categoryId("services")
-                        .quantity(1)
-                        .unitPrice(diffStr)
-                        .build());
-            } else if (diff.compareTo(BigDecimal.ZERO) < 0) {
-                // Si la suma supera el monto a cobrar (descuento o cuota parcial),
-                // consolidar en un ítem único para evitar rechazo 400 de Mercado Pago
-                String itemDescription = (request.getDescription() != null && !request.getDescription().isBlank())
-                        ? request.getDescription()
-                        : "Consumo BeatHub Delivery #" + request.getPedidoId();
-                mpItems.clear();
-                mpItems.add(MpOrderRequest.Item.builder()
-                        .externalCode("ORD-" + request.getPedidoId())
-                        .title(itemDescription)
-                        .description(itemDescription)
-                        .categoryId("food_and_drink")
-                        .quantity(1)
-                        .unitPrice(formattedTotalAmount)
-                        .build());
+            if (diff.compareTo(BigDecimal.ZERO) != 0) {
+                boolean tieneItemServicio = mpItems.stream().anyMatch(it -> "services"
+                        .equalsIgnoreCase(it.getCategoryId())
+                        || (it.getExternalCode() != null && it.getExternalCode().toUpperCase().startsWith("FEE")));
+
+                if (diff.compareTo(BigDecimal.ZERO) > 0 && !tieneItemServicio) {
+                    String diffStr = noDecimals
+                            ? diff.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
+                            : diff.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
+                    mpItems.add(MpOrderRequest.Item.builder()
+                            .externalCode("FEE-01")
+                            .title("Tarifa de servicio / Entrega")
+                            .description("Cargo por servicio y logística delivery")
+                            .categoryId("services")
+                            .quantity(1)
+                            .unitPrice(diffStr)
+                            .build());
+                } else if (!mpItems.isEmpty()) {
+                    // Buscar un ítem con quantity == 1 (preferiblemente tarifa de servicio) para absorber la diferencia
+                    MpOrderRequest.Item itemToAdjust = null;
+                    for (var it : mpItems) {
+                        if (("services".equalsIgnoreCase(it.getCategoryId()) || (it.getExternalCode() != null && it.getExternalCode().toUpperCase().startsWith("FEE")))
+                                && it.getQuantity() == 1) {
+                            itemToAdjust = it;
+                            break;
+                        }
+                    }
+                    if (itemToAdjust == null) {
+                        for (var it : mpItems) {
+                            if (it.getQuantity() == 1) {
+                                itemToAdjust = it;
+                                break;
+                            }
+                        }
+                    }
+                    if (itemToAdjust == null) {
+                        itemToAdjust = mpItems.get(mpItems.size() - 1);
+                    }
+
+                    BigDecimal currentUnit = new BigDecimal(itemToAdjust.getUnitPrice());
+                    BigDecimal adjustedUnit = currentUnit.add(diff.divide(BigDecimal.valueOf(itemToAdjust.getQuantity()), noDecimals ? 0 : 2, RoundingMode.HALF_UP));
+                    if (adjustedUnit.compareTo(BigDecimal.ZERO) > 0) {
+                        String adjustedStr = noDecimals
+                                ? adjustedUnit.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
+                                : adjustedUnit.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
+                        itemToAdjust.setUnitPrice(adjustedStr);
+                    }
+                }
+            }
+
+            // Recalcular matemáticamente la suma final exacta de los ítems:
+            // Mercado Pago exige con rigor que total_amount == sum(items.unit_price * quantity)
+            BigDecimal finalItemsSum = BigDecimal.ZERO;
+            for (var it : mpItems) {
+                BigDecimal p = new BigDecimal(it.getUnitPrice());
+                BigDecimal q = BigDecimal.valueOf(it.getQuantity());
+                finalItemsSum = finalItemsSum.add(p.multiply(q));
+            }
+            formattedTotalAmount = noDecimals
+                    ? finalItemsSum.setScale(0, RoundingMode.HALF_UP).toPlainString()
+                    : finalItemsSum.setScale(2, RoundingMode.HALF_UP).toPlainString();
+
+            if (pedidoPago != null) {
+                pedidoPago.setMonto(new BigDecimal(formattedTotalAmount));
+                pedidoPagoRepository.save(pedidoPago);
             }
         }
 
         String statementDesc = (request.getStatementDescriptor() != null && !request.getStatementDescriptor().isBlank())
                 ? request.getStatementDescriptor().trim()
-                : resolveDefaultStatementDescriptor(arenaId);
+                : (mpAccount.isDavivienda()
+                        ? mercadoPagoProperties.resolveStatementDescriptor(mpAccount)
+                        : resolveDefaultStatementDescriptor(arenaId));
+
+        if (statementDesc == null || statementDesc.isBlank()) {
+            statementDesc = "BiteUp DAVI";
+        }
 
         if (statementDesc != null) {
             String lower = statementDesc.toLowerCase();
@@ -864,7 +1030,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
 
         // 5. Invocar POST /v1/orders en Mercado Pago (API Oficial Orders con Checkout
         // Pro)
-        MpOrderResponse mpResp = mercadoPagoClient.createOrder(orderReq, arenaId, usuarioId, null);
+        MpOrderResponse mpResp = mercadoPagoClient.createOrder(orderReq, arenaId, usuarioId, null, mpAccount);
 
         String checkoutUrl = mpResp.getCheckoutUrl() != null && !mpResp.getCheckoutUrl().isBlank()
                 ? mpResp.getCheckoutUrl()
@@ -980,7 +1146,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             // Pro), consultar orden directamente
             if (pedidoPago.getMpOrderId() != null && !pedidoPago.getMpOrderId().isBlank()) {
                 try {
-                    MpOrderResponse mpOrder = mercadoPagoClient.getOrder(pedidoPago.getMpOrderId(), arenaId, usuarioId);
+                    MpOrderResponse mpOrder = mercadoPagoClient.getOrder(pedidoPago.getMpOrderId(), arenaId, usuarioId,
+                            pedidoPago.resolveMpAccount());
                     if (mpOrder != null) {
                         resolvedTerminal = mpOrder.resolveTerminalCode();
                         String status = mpOrder.getStatus();
@@ -1040,7 +1207,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             if (!sincronizado && pedidoPago.getMpPaymentId() != null && !pedidoPago.getMpPaymentId().isBlank()) {
                 try {
                     MpPaymentDetailResponse paymentDetail = mercadoPagoClient.getPayment(pedidoPago.getMpPaymentId(),
-                            arenaId, usuarioId);
+                            arenaId, usuarioId, pedidoPago.resolveMpAccount());
                     if (paymentDetail != null) {
                         pedidoPago.setActionCode(paymentDetail.getStatus());
                         pedidoPago.setActionCodeDescription(paymentDetail.getStatusDetail());
@@ -1292,6 +1459,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 .grupoPagoUsuario(grupoPagoUsuario)
                 .pasarelaId(PASARELA_MERCADOPAGO_ID)
                 .monto(request.getMonto())
+                .mpAccount(MercadoPagoAccount.STANDARD.name())
                 .moneda(mercadoPagoProperties.getCurrency())
                 .referenciaPago(referenciaPago)
                 .ipCliente(ipCliente)
@@ -1404,7 +1572,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
 
         BigDecimal montoReembolso = request.getMonto() != null ? request.getMonto() : pedidoPago.getMonto();
         mercadoPagoClient.refundOrder(pedidoPago.getMpOrderId(), pedidoPago.getMpPaymentId(), montoReembolso, arenaId,
-                usuarioId);
+                usuarioId, pedidoPago.resolveMpAccount());
 
         pedidoPago.setEstadoId(PedidoPago.ESTADO_REVERSADO); // 25: Reversado / Reembolsado (Flujo 5)
         pedidoPagoRepository.save(pedidoPago);
@@ -1558,17 +1726,47 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         log.info("[MercadoPago Webhook] Recibido payload: {}, xSignature={}, xRequestId={}, dataId={}",
                 rawBody, xSignature, xRequestId, dataId);
 
-        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01)
-        String secret = mercadoPagoProperties.getWebhookSecret();
-        if (secret == null || secret.isBlank()) {
+        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01) soportando cuenta Estándar y Davivienda
+        String stdSecret = mercadoPagoProperties.getWebhookSecret();
+        String daviSecret = mercadoPagoProperties.resolveWebhookSecret(MercadoPagoAccount.DAVIVIENDA_10);
+        boolean hasStdSecret = stdSecret != null && !stdSecret.isBlank();
+        boolean hasDaviSecret = daviSecret != null && !daviSecret.isBlank();
+
+        if (!hasStdSecret && !hasDaviSecret) {
             log.error(
-                    "[MercadoPago Webhook] Webhook secret no configurado; rechazando notificación por seguridad (Fail-Closed)");
+                    "[MercadoPago Webhook] Webhook secret no configurado en ninguna cuenta; rechazando notificación por seguridad (Fail-Closed)");
             throw new UnauthorizedException("Webhook secret de Mercado Pago no configurado");
         }
         if (xSignature == null || xSignature.isBlank() || xRequestId == null || xRequestId.isBlank()) {
             log.error("[MercadoPago Webhook] Headers de firma ausentes (x-signature={}, x-request-id={})",
                     xSignature, xRequestId);
             throw new UnauthorizedException("Headers de autenticación x-signature y x-request-id son obligatorios");
+        }
+
+        boolean valid = false;
+        RuntimeException lastEx = null;
+        if (hasStdSecret) {
+            try {
+                validateWebhookSignature(stdSecret, rawBody, xSignature, xRequestId, dataId);
+                valid = true;
+            } catch (UnauthorizedException | PaymentException ex) {
+                lastEx = ex;
+            }
+        }
+        if (!valid && hasDaviSecret) {
+            try {
+                validateWebhookSignature(daviSecret, rawBody, xSignature, xRequestId, dataId);
+                valid = true;
+            } catch (UnauthorizedException | PaymentException ex) {
+                lastEx = ex;
+            }
+        }
+        if (!valid) {
+            if (lastEx instanceof UnauthorizedException uex) {
+                throw uex;
+            }
+            throw new UnauthorizedException(lastEx != null ? lastEx.getMessage()
+                    : "Firma del webhook inválida para todas las cuentas configuradas");
         }
         validateWebhookSignature(secret, rawBody, xSignature, xRequestId, dataId);
 
@@ -1625,8 +1823,17 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     || orderId.matches("\\d+");
             if (isPaymentTopic) {
                 try {
-                    com.beathub.multiarenas.delivery.payment.client.dto.mercadopago.MpPaymentDetailResponse mpPayment = mercadoPagoClient
-                            .getPayment(orderId, null, null);
+                    com.beathub.multiarenas.delivery.payment.client.dto.mercadopago.MpPaymentDetailResponse mpPayment = null;
+                    try {
+                        mpPayment = mercadoPagoClient.getPayment(orderId, null, null, MercadoPagoAccount.STANDARD);
+                    } catch (Exception exStd) {
+                        if (mercadoPagoProperties.getDavivienda().isConfigured()) {
+                            mpPayment = mercadoPagoClient.getPayment(orderId, null, null,
+                                    MercadoPagoAccount.DAVIVIENDA_10);
+                        } else {
+                            throw exStd;
+                        }
+                    }
                     if (mpPayment != null && mpPayment.getExternalReference() != null) {
                         PedidoPago porRef = pedidoPagoRepository.findByReferenciaPago(mpPayment.getExternalReference())
                                 .orElse(null);
@@ -1650,7 +1857,16 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             // B. Intentar consultar orden directamente ante MP para obtener
             // external_reference
             try {
-                MpOrderResponse mpOrder = mercadoPagoClient.getOrder(orderId, null, null);
+                MpOrderResponse mpOrder = null;
+                try {
+                    mpOrder = mercadoPagoClient.getOrder(orderId, null, null, MercadoPagoAccount.STANDARD);
+                } catch (Exception exStd) {
+                    if (mercadoPagoProperties.getDavivienda().isConfigured()) {
+                        mpOrder = mercadoPagoClient.getOrder(orderId, null, null, MercadoPagoAccount.DAVIVIENDA_10);
+                    } else {
+                        throw exStd;
+                    }
+                }
                 if (mpOrder != null && mpOrder.getExternalReference() != null) {
                     PedidoPago porRef = pedidoPagoRepository.findByReferenciaPago(mpOrder.getExternalReference())
                             .orElse(null);
@@ -2365,5 +2581,82 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
         }
         return total;
+    }
+
+    private BigDecimal calcularDescuentoTotalOrdering(PedidoClientResponse pedidoInfo, List<Long> pedidoIds) {
+        if (pedidoInfo == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal descuento = pedidoInfo.getDescuentoTotal() != null ? pedidoInfo.getDescuentoTotal() : BigDecimal.ZERO;
+        if (pedidoInfo.getSubpedidos() != null && !pedidoInfo.getSubpedidos().isEmpty()) {
+            for (PedidoClientResponse sub : pedidoInfo.getSubpedidos()) {
+                if (sub.getDescuentoTotal() != null && sub.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                    descuento = descuento.add(sub.getDescuentoTotal());
+                }
+            }
+        } else if (pedidoIds != null && !pedidoIds.isEmpty()) {
+            for (Long otroPedidoId : pedidoIds) {
+                if (otroPedidoId != null && !otroPedidoId.equals(pedidoInfo.getId())) {
+                    try {
+                        PedidoClientResponse otro = orderingClient.getPedido(otroPedidoId, null).orElse(null);
+                        if (otro != null && otro.getDescuentoTotal() != null
+                                && Objects.equals(otro.getUsuarioId(), pedidoInfo.getUsuarioId())
+                                && otro.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                            descuento = descuento.add(otro.getDescuentoTotal());
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[BU-03] No se pudo consultar el descuento del pedido hermano #{}: {}",
+                                otroPedidoId, ex.getMessage());
+                    }
+                }
+            }
+        }
+        return descuento;
+    }
+
+    private BigDecimal calcularSubtotalProductos(PedidoClientResponse pedidoInfo, List<Long> pedidoIds) {
+        BigDecimal subtotal = BigDecimal.ZERO;
+        if (pedidoInfo.getItems() != null && !pedidoInfo.getItems().isEmpty()) {
+            for (var it : pedidoInfo.getItems()) {
+                if (it.getSubtotal() != null && it.getSubtotal().compareTo(BigDecimal.ZERO) > 0) {
+                    subtotal = subtotal.add(it.getSubtotal());
+                } else if (it.getPrecioUnitario() != null && it.getCantidad() != null) {
+                    subtotal = subtotal.add(it.getPrecioUnitario().multiply(BigDecimal.valueOf(it.getCantidad())));
+                }
+            }
+        }
+        if (pedidoInfo.getSubpedidos() != null && !pedidoInfo.getSubpedidos().isEmpty()) {
+            for (PedidoClientResponse sub : pedidoInfo.getSubpedidos()) {
+                if (sub.getItems() != null) {
+                    for (var it : sub.getItems()) {
+                        if (it.getSubtotal() != null && it.getSubtotal().compareTo(BigDecimal.ZERO) > 0) {
+                            subtotal = subtotal.add(it.getSubtotal());
+                        } else if (it.getPrecioUnitario() != null && it.getCantidad() != null) {
+                            subtotal = subtotal
+                                    .add(it.getPrecioUnitario().multiply(BigDecimal.valueOf(it.getCantidad())));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Si no se pudo derivar de los items pero se conoce el cargo por servicio o
+        // tarifa adicional
+        if (subtotal.compareTo(BigDecimal.ZERO) <= 0) {
+            BigDecimal totalOficial = calcularValorTotalOficial(pedidoInfo, pedidoIds);
+            BigDecimal totalCargo = pedidoInfo.getCargoServicio() != null ? pedidoInfo.getCargoServicio()
+                    : BigDecimal.ZERO;
+            if (pedidoInfo.getSubpedidos() != null) {
+                for (var s : pedidoInfo.getSubpedidos()) {
+                    if (s.getCargoServicio() != null)
+                        totalCargo = totalCargo.add(s.getCargoServicio());
+                }
+            }
+            subtotal = totalOficial.subtract(totalCargo);
+            if (subtotal.compareTo(BigDecimal.ZERO) < 0) {
+                subtotal = totalOficial;
+            }
+        }
+        return subtotal;
     }
 }

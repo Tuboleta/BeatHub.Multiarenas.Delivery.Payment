@@ -115,8 +115,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedidoInfo, request.getPedidoIds());
                 BigDecimal descuentoPrevioOrdering = calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds());
                 if (!mpAccount.isDavivienda() && descuentoPrevioOrdering.compareTo(BigDecimal.ZERO) > 0) {
-                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga
-                    // por cuenta STANDARD
+                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga por cuenta STANDARD
                     BigDecimal valorBrutoRestaurado = valorTotalOficial.add(descuentoPrevioOrdering)
                             .setScale(2, RoundingMode.HALF_UP);
                     log.info(
@@ -204,8 +203,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 // Ordering ya aplicó el descuento Davivienda al valorTotal del pedido
                 chargeAmount = request.getMonto();
             } else {
-                // El pedido viene con valor bruto; aplicar el descuento promocional y
-                // sincronizar en Ordering
+                // El pedido viene con valor bruto; aplicar el descuento promocional y sincronizar en Ordering
                 chargeAmount = request.getMonto().subtract(discountAmount).setScale(2, RoundingMode.HALF_UP);
                 if (request.getPedidoId() != null && request.getGrupoPagoUsuarioId() == null) {
                     orderingClient.syncDaviviendaDiscount(request.getPedidoId(), true, null);
@@ -752,12 +750,10 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             .unitPrice(diffStr)
                             .build());
                 } else if (!mpItems.isEmpty()) {
-                    // Buscar un ítem con quantity == 1 (preferiblemente tarifa de servicio) para
-                    // absorber la diferencia
+                    // Buscar un ítem con quantity == 1 (preferiblemente tarifa de servicio) para absorber la diferencia
                     MpOrderRequest.Item itemToAdjust = null;
                     for (var it : mpItems) {
-                        if (("services".equalsIgnoreCase(it.getCategoryId()) || (it.getExternalCode() != null
-                                && it.getExternalCode().toUpperCase().startsWith("FEE")))
+                        if (("services".equalsIgnoreCase(it.getCategoryId()) || (it.getExternalCode() != null && it.getExternalCode().toUpperCase().startsWith("FEE")))
                                 && it.getQuantity() == 1) {
                             itemToAdjust = it;
                             break;
@@ -776,8 +772,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     }
 
                     BigDecimal currentUnit = new BigDecimal(itemToAdjust.getUnitPrice());
-                    BigDecimal adjustedUnit = currentUnit.add(diff.divide(
-                            BigDecimal.valueOf(itemToAdjust.getQuantity()), noDecimals ? 0 : 2, RoundingMode.HALF_UP));
+                    BigDecimal adjustedUnit = currentUnit.add(diff.divide(BigDecimal.valueOf(itemToAdjust.getQuantity()), noDecimals ? 0 : 2, RoundingMode.HALF_UP));
                     if (adjustedUnit.compareTo(BigDecimal.ZERO) > 0) {
                         String adjustedStr = noDecimals
                                 ? adjustedUnit.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
@@ -788,8 +783,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
 
             // Recalcular matemáticamente la suma final exacta de los ítems:
-            // Mercado Pago exige con rigor que total_amount == sum(items.unit_price *
-            // quantity)
+            // Mercado Pago exige con rigor que total_amount == sum(items.unit_price * quantity)
             BigDecimal finalItemsSum = BigDecimal.ZERO;
             for (var it : mpItems) {
                 BigDecimal p = new BigDecimal(it.getUnitPrice());
@@ -1668,8 +1662,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         log.info("[MercadoPago Webhook] Recibido payload: {}, xSignature={}, xRequestId={}, dataId={}",
                 rawBody, xSignature, xRequestId, dataId);
 
-        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01) soportando
-        // cuenta Estándar y Davivienda
+        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01) soportando cuenta Estándar y Davivienda
         String stdSecret = mercadoPagoProperties.getWebhookSecret();
         String daviSecret = mercadoPagoProperties.resolveWebhookSecret(MercadoPagoAccount.DAVIVIENDA_10);
         boolean hasStdSecret = stdSecret != null && !stdSecret.isBlank();
@@ -2510,9 +2503,10 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                         PedidoClientResponse otro = orderingClient.getPedido(otroPedidoId, null).orElse(null);
                         if (otro != null && otro.getDescuentoTotal() != null
                                 && Objects.equals(otro.getUsuarioId(), pedidoInfo.getUsuarioId())
-             
-
-                     }                } catch (Exception ex) {
+                                && otro.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                            descuento = descuento.add(otro.getDescuentoTotal());
+                        }
+                    } catch (Exception ex) {
                         log.warn("[BU-03] No se pudo consultar el descuento del pedido hermano #{}: {}",
                                 otroPedidoId, ex.getMessage());
                     }

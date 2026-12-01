@@ -465,4 +465,88 @@ class MercadoPagoServiceImplTest {
                 assertEquals(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.STANDARD,
                                 accountCaptor.getValue());
         }
+
+        @Test
+        @DisplayName("queryOrderStatus aprueba pago grupal COP con decimales previos (37223.33 vs 37223) y marca participante y vaca")
+        void queryOrderStatus_PagoGrupalConRedondeoCopPrevio_ApruebaYMarcaPagado() {
+                var gp = com.beathub.multiarenas.delivery.payment.entity.GrupoPago.builder()
+                                .id(31L)
+                                .codigoUnico("GRP-B83F31")
+                                .nombre("GRP-B83F31")
+                                .arenaId("1")
+                                .pedidoId(547L)
+                                .cantidadPersonas(3)
+                                .valorTotal(new BigDecimal("111670.00"))
+                                .totalPagado(new BigDecimal("74446.00"))
+                                .saldoPendiente(new BigDecimal("37224.00"))
+                                .estadoId(1)
+                                .build();
+
+                var gpu = com.beathub.multiarenas.delivery.payment.entity.GrupoPagoUsuario.builder()
+                                .id(101L)
+                                .grupoPago(gp)
+                                .usuarioId(10L)
+                                .montoAsignado(new BigDecimal("37223.33"))
+                                .montoPagado(BigDecimal.ZERO)
+                                .esLider(true)
+                                .estadoId(1)
+                                .build();
+
+                var pedidoPago = PedidoPago.builder()
+                                .id(901L)
+                                .pedidoId(547L)
+                                .arenaId("1")
+                                .usuarioId(10L)
+                                .grupoPagoUsuario(gpu)
+                                .pasarelaId(1)
+                                .mpOrderId("ORD01TEST547")
+                                .referenciaPago("MP-ORD-547-1")
+                                .monto(new BigDecimal("37223.33"))
+                                .moneda("COP")
+                                .estadoId(PedidoPago.ESTADO_INICIADO)
+                                .build();
+
+                when(pedidoPagoRepository.findById(901L)).thenReturn(Optional.of(pedidoPago));
+                when(pedidoPagoRepository.save(any(PedidoPago.class))).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoUsuarioRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoUsuarioRepository.findByGrupoPagoId(31L)).thenReturn(java.util.List.of(gpu));
+
+                var rejectedAttempt = new MpOrderResponse.PaymentResponse();
+                rejectedAttempt.setId("PAY-REJ-1");
+                rejectedAttempt.setStatus("rejected");
+                rejectedAttempt.setAmount(new BigDecimal("37223"));
+
+                var approvedAttempt = new MpOrderResponse.PaymentResponse();
+                approvedAttempt.setId("PAY-OK-2");
+                approvedAttempt.setStatus("approved");
+                approvedAttempt.setStatusDetail("accredited");
+                approvedAttempt.setAmount(new BigDecimal("37223"));
+                approvedAttempt.setPaidAmount(new BigDecimal("37223"));
+                approvedAttempt.setAuthorizationCode("AUTH123");
+
+                var tx = new MpOrderResponse.Transactions();
+                tx.setPayments(java.util.List.of(rejectedAttempt, approvedAttempt));
+
+                MpOrderResponse mpOrder = new MpOrderResponse();
+                mpOrder.setId("ORD01TEST547");
+                mpOrder.setStatus("processed");
+                mpOrder.setCurrencyId("COP");
+                mpOrder.setExternalReference("MP-ORD-547-1");
+                mpOrder.setTotalAmount(new BigDecimal("37223"));
+                mpOrder.setTransactions(tx);
+
+                when(mercadoPagoClient.getOrder(eq("ORD01TEST547"), any(), any(), any())).thenReturn(mpOrder);
+
+                var statusResp = mercadoPagoService.queryOrderStatus(901L, "1", 10L);
+
+                assertNotNull(statusResp);
+                assertEquals(PedidoPago.ESTADO_APROBADO, statusResp.getEstadoId());
+                assertEquals(new BigDecimal("37223"), pedidoPago.getMonto());
+                assertEquals(2, gpu.getEstadoId());
+                assertEquals(new BigDecimal("37223"), gpu.getMontoPagado());
+                assertEquals(2, gp.getEstadoId());
+                assertEquals(BigDecimal.ZERO, gp.getSaldoPendiente());
+                verify(orderingClient).updateOrderStatus(eq(547L), eq(PedidoPago.ESTADO_APROBADO), any(), any(), any(), any(), eq(new BigDecimal("111670.00")), any());
+        }
 }

@@ -27,16 +27,24 @@ public class AuthServiceClient {
     @Value("${services.auth.url:http://localhost:8080/api/v1/auth}")
     private String authServiceUrl;
 
-    // Cache en memoria para evitar llamadas redundantes por cada sondeo
-    private final Map<Long, UserClientResponse> userCache = new ConcurrentHashMap<>();
+    // Cache en memoria con TTL corto para evitar llamadas redundantes sin estancar perfiles incompletos
+    private static final long CACHE_TTL_MS = 5 * 60 * 1000L;
+    private final Map<Long, CachedUser> userCache = new ConcurrentHashMap<>();
+
+    private record CachedUser(UserClientResponse user, long cachedAtMillis) {}
 
     public Optional<UserClientResponse> getUsuario(Long usuarioId) {
         if (usuarioId == null) {
             return Optional.empty();
         }
 
-        if (userCache.containsKey(usuarioId)) {
-            return Optional.of(userCache.get(usuarioId));
+        CachedUser cached = userCache.get(usuarioId);
+        if (cached != null) {
+            boolean withinTtl = (System.currentTimeMillis() - cached.cachedAtMillis()) < CACHE_TTL_MS;
+            boolean hasAddress = cached.user().getDireccion() != null && !cached.user().getDireccion().isBlank();
+            if (withinTtl && hasAddress) {
+                return Optional.of(cached.user());
+            }
         }
 
         String url = authServiceUrl + "/usuarios/" + usuarioId;
@@ -56,7 +64,11 @@ public class AuthServiceClient {
                 JsonNode dataNode = root.has("data") ? root.get("data") : root;
                 UserClientResponse user = objectMapper.treeToValue(dataNode, UserClientResponse.class);
                 if (user != null) {
-                    userCache.put(usuarioId, user);
+                    if (user.getDireccion() != null && !user.getDireccion().isBlank()) {
+                        userCache.put(usuarioId, new CachedUser(user, System.currentTimeMillis()));
+                    } else {
+                        userCache.remove(usuarioId);
+                    }
                     return Optional.of(user);
                 }
             }

@@ -619,7 +619,9 @@ public class PaymentServiceImpl implements PaymentService {
             BigDecimal pagadoPrevio = gpu.getMontoPagado() != null ? gpu.getMontoPagado() : BigDecimal.ZERO;
             gpu.setMontoPagado(pagadoPrevio.add(pedidoPago.getMonto()));
 
-            if (gpu.getMontoAsignado() != null && gpu.getMontoPagado().compareTo(gpu.getMontoAsignado()) >= 0) {
+            BigDecimal TOLERANCIA_CUOTA = new BigDecimal("1.00");
+            if (gpu.getMontoAsignado() != null
+                    && gpu.getMontoAsignado().subtract(gpu.getMontoPagado()).compareTo(TOLERANCIA_CUOTA) <= 0) {
                 gpu.setEstadoId(2); // 2: Pagado
             }
             grupoPagoUsuarioRepository.save(gpu);
@@ -633,8 +635,10 @@ public class PaymentServiceImpl implements PaymentService {
                 BigDecimal valorTotal = gp.getValorTotal() != null ? gp.getValorTotal() : BigDecimal.ZERO;
                 BigDecimal nuevoSaldo = valorTotal.subtract(nuevoTotalPagado).max(BigDecimal.ZERO);
 
-                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP: <= $1.00)
-                BigDecimal TOLERANCIA_REDONDEO = new BigDecimal("1.00");
+                int personasGrupo = gp.getCantidadPersonas() != null && gp.getCantidadPersonas() > 1
+                        ? gp.getCantidadPersonas()
+                        : 2;
+                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.max(1, (personasGrupo + 1) / 2));
                 if (nuevoSaldo.compareTo(TOLERANCIA_REDONDEO) <= 0) {
                     nuevoSaldo = BigDecimal.ZERO;
                 }

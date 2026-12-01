@@ -127,7 +127,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedidoInfo, request.getPedidoIds());
                 BigDecimal descuentoPrevioOrdering = calcularDescuentoTotalOrdering(pedidoInfo, request.getPedidoIds());
                 if (!mpAccount.isDavivienda() && descuentoPrevioOrdering.compareTo(BigDecimal.ZERO) > 0) {
-                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga por cuenta STANDARD
+                    // El pedido tenía descuento Davivienda de un intento previo, pero ahora paga
+                    // por cuenta STANDARD
                     BigDecimal valorBrutoRestaurado = valorTotalOficial.add(descuentoPrevioOrdering)
                             .setScale(2, RoundingMode.HALF_UP);
                     log.info(
@@ -215,7 +216,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 // Ordering ya aplicó el descuento Davivienda al valorTotal del pedido
                 chargeAmount = request.getMonto();
             } else {
-                // El pedido viene con valor bruto; aplicar el descuento promocional y sincronizar en Ordering
+                // El pedido viene con valor bruto; aplicar el descuento promocional y
+                // sincronizar en Ordering
                 chargeAmount = request.getMonto().subtract(discountAmount).setScale(2, RoundingMode.HALF_UP);
                 if (request.getPedidoId() != null && request.getGrupoPagoUsuarioId() == null) {
                     orderingClient.syncDaviviendaDiscount(request.getPedidoId(), true, null);
@@ -326,21 +328,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             if (p.getIdentificationNumber() != null && !p.getIdentificationNumber().isBlank())
                 payerDocNumber = p.getIdentificationNumber().trim();
             if (p.getAddress() != null) {
-                String stName = p.getAddress().getStreetName();
-                String zip = p.getAddress().getZipCode();
-                String stNum = sanitizeStreetNumber(p.getAddress().getStreetNumber(), stName, zip);
-                String cityName = p.getAddress().getCityName();
-                String neigh = (p.getAddress().getNeighborhood() != null && !p.getAddress().getNeighborhood().isBlank())
-                        ? p.getAddress().getNeighborhood().trim()
-                        : cityName;
-
-                payerAddress = MpOrderRequest.Address.builder()
-                        .zipCode(zip)
-                        .streetName(stName)
-                        .streetNumber(stNum)
-                        .neighborhood(neigh)
-                        .city(cityName)
-                        .build();
+                payerAddress = mergeAddressFromDto(payerAddress, p.getAddress());
             }
         }
 
@@ -365,6 +353,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 payerDocNumber = String.valueOf(ep.get("documento")).trim();
             if (payerDocType == null && ep.get("tipoDocumento") != null)
                 payerDocType = String.valueOf(ep.get("tipoDocumento")).trim();
+
+            payerAddress = mergeAddressFromExtraParams(payerAddress, ep);
         }
 
         // C. Prioridad 3: Datos de cliente registrados en el Pedido (Ordering)
@@ -413,37 +403,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             && !userInfo.getNumeroDocumento().isBlank()) {
                         payerDocNumber = userInfo.getNumeroDocumento().trim();
                     }
-                    if (payerAddress == null && userInfo.getDireccion() != null && !userInfo.getDireccion().isBlank()) {
-                        String dir = userInfo.getDireccion().trim();
-                        String zip = userInfo.getCodigoPostal() != null && !userInfo.getCodigoPostal().isBlank()
-                                ? userInfo.getCodigoPostal().trim()
-                                : "110111";
-                        String stName = dir;
-                        String stNum = null;
-                        java.util.regex.Matcher m = java.util.regex.Pattern
-                                .compile("^(.*?)(?:#|No\\.?|N°)\\s*(.*)$", java.util.regex.Pattern.CASE_INSENSITIVE)
-                                .matcher(dir);
-                        if (m.find()) {
-                            String p1 = m.group(1).trim();
-                            String p2 = m.group(2).trim();
-                            if (!p1.isEmpty())
-                                stName = p1;
-                            if (!p2.isEmpty())
-                                stNum = p2;
-                        }
-                        stNum = sanitizeStreetNumber(stNum, stName, zip);
-                        String city = userInfo.getCiudad() != null && !userInfo.getCiudad().isBlank()
-                                ? userInfo.getCiudad().trim()
-                                : "Bogota";
-                        String neighborhood = city;
-                        payerAddress = MpOrderRequest.Address.builder()
-                                .streetName(stName)
-                                .streetNumber(stNum)
-                                .neighborhood(neighborhood)
-                                .zipCode(zip)
-                                .city(city)
-                                .build();
-                    }
+                    payerAddress = mergeAddressFromUser(payerAddress, userInfo);
                 }
             } catch (Exception ex) {
                 log.warn("No se pudo obtener datos del usuario desde Auth: {}", ex.getMessage());
@@ -453,23 +413,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         // E. Prioridad 5: additional_info provisto explícitamente en el request
         if (request.getAdditionalInfo() != null && request.getAdditionalInfo().getPayer() != null) {
             var ap = request.getAdditionalInfo().getPayer();
-            if (ap.getAddress() != null && payerAddress == null) {
-                String stName = ap.getAddress().getStreetName();
-                String zip = ap.getAddress().getZipCode();
-                String stNum = sanitizeStreetNumber(ap.getAddress().getStreetNumber(), stName, zip);
-                String city = ap.getAddress().getCityName();
-                String neigh = (ap.getAddress().getNeighborhood() != null
-                        && !ap.getAddress().getNeighborhood().isBlank())
-                                ? ap.getAddress().getNeighborhood().trim()
-                                : city;
-
-                payerAddress = MpOrderRequest.Address.builder()
-                        .zipCode(zip)
-                        .streetName(stName)
-                        .streetNumber(stNum)
-                        .neighborhood(neigh)
-                        .city(city)
-                        .build();
+            if (ap.getAddress() != null) {
+                payerAddress = mergeAddressFromDto(payerAddress, ap.getAddress());
             }
             if (ap.getPhone() != null && !ap.getPhone().isBlank() && payerPhone == null) {
                 payerPhone = ap.getPhone().trim();
@@ -774,10 +719,12 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             .unitPrice(diffStr)
                             .build());
                 } else if (!mpItems.isEmpty()) {
-                    // Buscar un ítem con quantity == 1 (preferiblemente tarifa de servicio) para absorber la diferencia
+                    // Buscar un ítem con quantity == 1 (preferiblemente tarifa de servicio) para
+                    // absorber la diferencia
                     MpOrderRequest.Item itemToAdjust = null;
                     for (var it : mpItems) {
-                        if (("services".equalsIgnoreCase(it.getCategoryId()) || (it.getExternalCode() != null && it.getExternalCode().toUpperCase().startsWith("FEE")))
+                        if (("services".equalsIgnoreCase(it.getCategoryId()) || (it.getExternalCode() != null
+                                && it.getExternalCode().toUpperCase().startsWith("FEE")))
                                 && it.getQuantity() == 1) {
                             itemToAdjust = it;
                             break;
@@ -796,7 +743,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     }
 
                     BigDecimal currentUnit = new BigDecimal(itemToAdjust.getUnitPrice());
-                    BigDecimal adjustedUnit = currentUnit.add(diff.divide(BigDecimal.valueOf(itemToAdjust.getQuantity()), noDecimals ? 0 : 2, RoundingMode.HALF_UP));
+                    BigDecimal adjustedUnit = currentUnit.add(diff.divide(
+                            BigDecimal.valueOf(itemToAdjust.getQuantity()), noDecimals ? 0 : 2, RoundingMode.HALF_UP));
                     if (adjustedUnit.compareTo(BigDecimal.ZERO) > 0) {
                         String adjustedStr = noDecimals
                                 ? adjustedUnit.setScale(0, java.math.RoundingMode.HALF_UP).toPlainString()
@@ -807,7 +755,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
 
             // Recalcular matemáticamente la suma final exacta de los ítems:
-            // Mercado Pago exige con rigor que total_amount == sum(items.unit_price * quantity)
+            // Mercado Pago exige con rigor que total_amount == sum(items.unit_price *
+            // quantity)
             BigDecimal finalItemsSum = BigDecimal.ZERO;
             for (var it : mpItems) {
                 BigDecimal p = new BigDecimal(it.getUnitPrice());
@@ -1743,7 +1692,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         log.info("[MercadoPago Webhook] Recibido payload: {}, xSignature={}, xRequestId={}, dataId={}",
                 rawBody, xSignature, xRequestId, dataId);
 
-        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01) soportando cuenta Estándar y Davivienda
+        // 1. Validar firma HMAC SHA-256 obligatoria (Fail-Closed: C-01) soportando
+        // cuenta Estándar y Davivienda
         String stdSecret = mercadoPagoProperties.getWebhookSecret();
         String daviSecret = mercadoPagoProperties.resolveWebhookSecret(MercadoPagoAccount.DAVIVIENDA_10);
         boolean hasStdSecret = stdSecret != null && !stdSecret.isBlank();
@@ -1978,14 +1928,16 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         }
 
         if (mpAmount != null && pedidoPago.getMonto() != null) {
-            String effectiveCurrency = (mpCurrency != null && !mpCurrency.isBlank()) ? mpCurrency : pedidoPago.getMoneda();
+            String effectiveCurrency = (mpCurrency != null && !mpCurrency.isBlank()) ? mpCurrency
+                    : pedidoPago.getMoneda();
             boolean noDecimals = effectiveCurrency == null || "COP".equalsIgnoreCase(effectiveCurrency.trim())
                     || "CLP".equalsIgnoreCase(effectiveCurrency.trim());
             BigDecimal expectedAmount = noDecimals
                     ? pedidoPago.getMonto().setScale(0, RoundingMode.HALF_UP)
                     : pedidoPago.getMonto();
             if (mpAmount.compareTo(expectedAmount) < 0) {
-                log.error("[C-01][MercadoPago] Monto insuficiente para PedidoPago #{}: esperado={}, pagado={}, source={}",
+                log.error(
+                        "[C-01][MercadoPago] Monto insuficiente para PedidoPago #{}: esperado={}, pagado={}, source={}",
                         pedidoPago.getId(), pedidoPago.getMonto(), mpAmount, source);
                 throw new PaymentException("El monto pagado en Mercado Pago es inferior al monto del pedido");
             }
@@ -2234,7 +2186,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             gpu.setMontoPagado(pagadoPrevio.add(pedidoPago.getMonto()));
             BigDecimal TOLERANCIA_REDONDEO_CUOTA = new BigDecimal("1.00");
             if (gpu.getMontoAsignado() != null
-                    && gpu.getMontoAsignado().subtract(gpu.getMontoPagado()).compareTo(TOLERANCIA_REDONDEO_CUOTA) <= 0) {
+                    && gpu.getMontoAsignado().subtract(gpu.getMontoPagado())
+                            .compareTo(TOLERANCIA_REDONDEO_CUOTA) <= 0) {
                 gpu.setEstadoId(2);
             }
             grupoPagoUsuarioRepository.save(gpu);
@@ -2457,6 +2410,108 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         return "110111";
     }
 
+    private MpOrderRequest.Address mergeAddressFromDto(MpOrderRequest.Address current,
+            InitPaymentRequest.AddressDto dto) {
+        if (dto == null) {
+            return current;
+        }
+        return mergeAddressFields(current, dto.getStreetName(), dto.getStreetNumber(),
+                dto.getNeighborhood(), dto.getCityName(), dto.getZipCode());
+    }
+
+    private MpOrderRequest.Address mergeAddressFromExtraParams(MpOrderRequest.Address current,
+            Map<String, Object> ep) {
+        if (ep == null || ep.isEmpty()) {
+            return current;
+        }
+        String streetName = firstNonBlankExtraParam(ep, "street_name", "streetName", "direccion");
+        String streetNumber = firstNonBlankExtraParam(ep, "street_number", "streetNumber", "numeroCalle");
+        String neighborhood = firstNonBlankExtraParam(ep, "neighborhood", "barrio");
+        String city = firstNonBlankExtraParam(ep, "city", "cityName", "city_name", "ciudad");
+        String zipCode = firstNonBlankExtraParam(ep, "zip_code", "zipCode", "codigoPostal", "codigo_postal", "zip");
+        return mergeAddressFields(current, streetName, streetNumber, neighborhood, city, zipCode);
+    }
+
+    private MpOrderRequest.Address mergeAddressFromUser(MpOrderRequest.Address current, UserClientResponse userInfo) {
+        if (userInfo == null) {
+            return current;
+        }
+        boolean hasDireccion = isNonBlank(userInfo.getDireccion());
+        String stName = null;
+        String stNum = null;
+        if (hasDireccion) {
+            String dir = userInfo.getDireccion().trim();
+            stName = dir;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("^(.*?)(?:#|No\\.?|N°)\\s*(.*)$", java.util.regex.Pattern.CASE_INSENSITIVE)
+                    .matcher(dir);
+            if (m.find()) {
+                String p1 = m.group(1).trim();
+                String p2 = m.group(2).trim();
+                if (!p1.isEmpty()) {
+                    stName = p1;
+                }
+                if (!p2.isEmpty()) {
+                    stNum = p2;
+                }
+            }
+        }
+        String city = isNonBlank(userInfo.getCiudad())
+                ? userInfo.getCiudad().trim()
+                : (hasDireccion ? "Bogota" : null);
+        String zip = isNonBlank(userInfo.getCodigoPostal())
+                ? userInfo.getCodigoPostal().trim()
+                : (hasDireccion ? "110111" : null);
+        return mergeAddressFields(current, stName, stNum, city, city, zip);
+    }
+
+    private MpOrderRequest.Address mergeAddressFields(MpOrderRequest.Address current, String streetName,
+            String streetNumber, String neighborhood, String city, String zipCode) {
+        boolean hasIncoming = isNonBlank(streetName) || isNonBlank(streetNumber)
+                || isNonBlank(neighborhood) || isNonBlank(city) || isNonBlank(zipCode);
+        if (!hasIncoming) {
+            return current;
+        }
+        MpOrderRequest.Address target = current != null ? current : new MpOrderRequest.Address();
+        if (!isNonBlank(target.getStreetName()) && isNonBlank(streetName)) {
+            target.setStreetName(streetName.trim());
+        }
+        if (!isNonBlank(target.getStreetNumber()) && isNonBlank(streetNumber)) {
+            target.setStreetNumber(streetNumber.trim());
+        }
+        if (!isNonBlank(target.getCity()) && isNonBlank(city)) {
+            target.setCity(city.trim());
+        }
+        if (!isNonBlank(target.getNeighborhood())) {
+            if (isNonBlank(neighborhood)) {
+                target.setNeighborhood(neighborhood.trim());
+            } else if (isNonBlank(target.getCity())) {
+                target.setNeighborhood(target.getCity());
+            }
+        }
+        if (!isNonBlank(target.getZipCode()) && isNonBlank(zipCode)) {
+            target.setZipCode(zipCode.trim());
+        }
+        return target;
+    }
+
+    private String firstNonBlankExtraParam(Map<String, Object> ep, String... keys) {
+        for (String key : keys) {
+            Object val = ep.get(key);
+            if (val != null) {
+                String str = String.valueOf(val).trim();
+                if (!str.isEmpty() && !"null".equalsIgnoreCase(str)) {
+                    return str;
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isNonBlank(String val) {
+        return val != null && !val.isBlank();
+    }
+
     private String[] sanitizePhone(String phone, String areaCode) {
         String cleanArea = (areaCode != null && !areaCode.isBlank()) ? areaCode.replaceAll("\\D", "") : "57";
         if (cleanArea.isBlank()) {
@@ -2627,7 +2682,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         if (pedidoInfo == null) {
             return BigDecimal.ZERO;
         }
-        BigDecimal descuento = pedidoInfo.getDescuentoTotal() != null ? pedidoInfo.getDescuentoTotal() : BigDecimal.ZERO;
+        BigDecimal descuento = pedidoInfo.getDescuentoTotal() != null ? pedidoInfo.getDescuentoTotal()
+                : BigDecimal.ZERO;
         if (pedidoInfo.getSubpedidos() != null && !pedidoInfo.getSubpedidos().isEmpty()) {
             for (PedidoClientResponse sub : pedidoInfo.getSubpedidos()) {
                 if (sub.getDescuentoTotal() != null && sub.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {

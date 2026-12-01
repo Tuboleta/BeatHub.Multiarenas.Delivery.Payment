@@ -737,7 +737,15 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                     .quantity(1)
                     .unitPrice(formattedTotalAmount)
                     .build());
-        } else if (!esPagoGrupal) {
+        } else if (esPagoGrupal) {
+            if (pedidoPago != null) {
+                BigDecimal syncedAmount = new BigDecimal(formattedTotalAmount);
+                if (pedidoPago.getMonto() == null || pedidoPago.getMonto().compareTo(syncedAmount) != 0) {
+                    pedidoPago.setMonto(syncedAmount);
+                    pedidoPagoRepository.save(pedidoPago);
+                }
+            }
+        } else {
             // Asegurar que la suma exacta de los items coincida exactamente con
             // formattedTotalAmount requerido por Mercado Pago Orders
             BigDecimal totalItemsSum = BigDecimal.ZERO;
@@ -1187,6 +1195,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                                             : mpOrder.getTotalAmount());
                             validatePaymentIntegrity(pedidoPago, mpAmount, mpOrder.getCurrencyId(),
                                     mpOrder.getExternalReference(), "v1/orders:" + pedidoPago.getMpOrderId());
+                            syncRoundedMontoIfZeroDecimal(pedidoPago, mpAmount, mpOrder.getCurrencyId());
                         }
                         applyStateTransition(pedidoPago, newEstadoId, evalStatus, evalStatusDetail, resolvedMedioPago,
                                 resolvedTerminal);
@@ -1223,6 +1232,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             validatePaymentIntegrity(pedidoPago, paymentDetail.getTransactionAmount(),
                                     paymentDetail.getCurrencyId(), paymentDetail.getExternalReference(),
                                     "v1/payments:" + pedidoPago.getMpPaymentId());
+                            syncRoundedMontoIfZeroDecimal(pedidoPago, paymentDetail.getTransactionAmount(),
+                                    paymentDetail.getCurrencyId());
                         }
                         applyStateTransition(pedidoPago, newEstadoId, paymentDetail.getStatus(),
                                 paymentDetail.getStatusDetail(), resolvedMedioPago);
@@ -1243,9 +1254,14 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             if (!sincronizado && pedidoPago.getReferenciaPago() != null && !pedidoPago.getReferenciaPago().isBlank()) {
                 try {
                     List<MpPaymentDetailResponse> payments = mercadoPagoClient
-                            .searchPaymentByExternalReference(pedidoPago.getReferenciaPago(), arenaId, usuarioId);
+                            .searchPaymentByExternalReference(pedidoPago.getReferenciaPago(), arenaId, usuarioId,
+                                    pedidoPago.resolveMpAccount());
                     if (!payments.isEmpty()) {
-                        MpPaymentDetailResponse p = payments.get(payments.size() - 1);
+                        MpPaymentDetailResponse p = payments.stream()
+                                .filter(item -> mapMpStatusToEstadoId(item.getStatus(),
+                                        item.getStatusDetail()) == PedidoPago.ESTADO_APROBADO)
+                                .findFirst()
+                                .orElse(payments.get(payments.size() - 1));
                         if (pedidoPago.getMpPaymentId() == null
                                 || !Integer.valueOf(2).equals(pedidoPago.getEstadoId())) {
                             pedidoPago.setMpPaymentId(p.getId());
@@ -1262,6 +1278,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                         if (newEstadoId == PedidoPago.ESTADO_APROBADO) {
                             validatePaymentIntegrity(pedidoPago, p.getTransactionAmount(), p.getCurrencyId(),
                                     p.getExternalReference(), "v1/payments/search:" + p.getId());
+                            syncRoundedMontoIfZeroDecimal(pedidoPago, p.getTransactionAmount(), p.getCurrencyId());
                         }
                         applyStateTransition(pedidoPago, newEstadoId, p.getStatus(), p.getStatusDetail(),
                                 resolvedMedioPago);
@@ -1960,11 +1977,18 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             throw new PaymentException("La referencia externa del pago no corresponde al pedido");
         }
 
-        if (mpAmount != null && pedidoPago.getMonto() != null
-                && mpAmount.compareTo(pedidoPago.getMonto()) < 0) {
-            log.error("[C-01][MercadoPago] Monto insuficiente para PedidoPago #{}: esperado={}, pagado={}, source={}",
-                    pedidoPago.getId(), pedidoPago.getMonto(), mpAmount, source);
-            throw new PaymentException("El monto pagado en Mercado Pago es inferior al monto del pedido");
+        if (mpAmount != null && pedidoPago.getMonto() != null) {
+            String effectiveCurrency = (mpCurrency != null && !mpCurrency.isBlank()) ? mpCurrency : pedidoPago.getMoneda();
+            boolean noDecimals = effectiveCurrency == null || "COP".equalsIgnoreCase(effectiveCurrency.trim())
+                    || "CLP".equalsIgnoreCase(effectiveCurrency.trim());
+            BigDecimal expectedAmount = noDecimals
+                    ? pedidoPago.getMonto().setScale(0, RoundingMode.HALF_UP)
+                    : pedidoPago.getMonto();
+            if (mpAmount.compareTo(expectedAmount) < 0) {
+                log.error("[C-01][MercadoPago] Monto insuficiente para PedidoPago #{}: esperado={}, pagado={}, source={}",
+                        pedidoPago.getId(), pedidoPago.getMonto(), mpAmount, source);
+                throw new PaymentException("El monto pagado en Mercado Pago es inferior al monto del pedido");
+            }
         }
 
         if (mpCurrency != null && !mpCurrency.isBlank()
@@ -1973,6 +1997,19 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             log.error("[C-01][MercadoPago] Moneda no coincide para PedidoPago #{}: esperada={}, recibida={}, source={}",
                     pedidoPago.getId(), pedidoPago.getMoneda(), mpCurrency, source);
             throw new PaymentException("La moneda del pago en Mercado Pago no coincide con la del pedido");
+        }
+    }
+
+    private void syncRoundedMontoIfZeroDecimal(PedidoPago pedidoPago, BigDecimal mpAmount, String mpCurrency) {
+        if (pedidoPago == null || mpAmount == null || pedidoPago.getMonto() == null) {
+            return;
+        }
+        String effectiveCurrency = (mpCurrency != null && !mpCurrency.isBlank()) ? mpCurrency : pedidoPago.getMoneda();
+        boolean noDecimals = effectiveCurrency == null || "COP".equalsIgnoreCase(effectiveCurrency.trim())
+                || "CLP".equalsIgnoreCase(effectiveCurrency.trim());
+        if (noDecimals && mpAmount.compareTo(pedidoPago.getMonto()) < 0
+                && mpAmount.compareTo(pedidoPago.getMonto().setScale(0, RoundingMode.HALF_UP)) >= 0) {
+            pedidoPago.setMonto(mpAmount);
         }
     }
 
@@ -2195,7 +2232,9 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             GrupoPagoUsuario gpu = pedidoPago.getGrupoPagoUsuario();
             BigDecimal pagadoPrevio = gpu.getMontoPagado() != null ? gpu.getMontoPagado() : BigDecimal.ZERO;
             gpu.setMontoPagado(pagadoPrevio.add(pedidoPago.getMonto()));
-            if (gpu.getMontoAsignado() != null && gpu.getMontoPagado().compareTo(gpu.getMontoAsignado()) >= 0) {
+            BigDecimal TOLERANCIA_REDONDEO_CUOTA = new BigDecimal("1.00");
+            if (gpu.getMontoAsignado() != null
+                    && gpu.getMontoAsignado().subtract(gpu.getMontoPagado()).compareTo(TOLERANCIA_REDONDEO_CUOTA) <= 0) {
                 gpu.setEstadoId(2);
             }
             grupoPagoUsuarioRepository.save(gpu);
@@ -2209,9 +2248,11 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 BigDecimal valorTotal = gp.getValorTotal() != null ? gp.getValorTotal() : BigDecimal.ZERO;
                 BigDecimal nuevoSaldo = valorTotal.subtract(nuevoTotalPagado).max(BigDecimal.ZERO);
 
-                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP: <=
-                // $1.00)
-                BigDecimal TOLERANCIA_REDONDEO = new BigDecimal("1.00");
+                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP)
+                int personasGrupo = gp.getCantidadPersonas() != null && gp.getCantidadPersonas() > 1
+                        ? gp.getCantidadPersonas()
+                        : 2;
+                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.max(1, (personasGrupo + 1) / 2));
                 if (nuevoSaldo.compareTo(TOLERANCIA_REDONDEO) <= 0) {
                     nuevoSaldo = BigDecimal.ZERO;
                 }

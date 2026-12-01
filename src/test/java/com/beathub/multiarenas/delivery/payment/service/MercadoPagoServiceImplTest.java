@@ -415,6 +415,132 @@ class MercadoPagoServiceImplTest {
         }
 
         @Test
+        @DisplayName("initiateOrder con cuenta Davivienda incluye dirección del request.payer.address igual que cuenta inicial")
+        void initiateOrder_CuentaDavivienda_IncluyeDireccionDesdeRequestPayer() {
+                InitPaymentRequest request = new InitPaymentRequest();
+                request.setPedidoId(203L);
+                request.setMonto(new BigDecimal("45000.00"));
+                request.setTipoPagoId(1);
+                request.setEsDescuentoDavivienda(true);
+                request.setCuenta("davivienda");
+
+                InitPaymentRequest.PayerDto payer = new InitPaymentRequest.PayerDto();
+                payer.setEmail("cliente@example.com");
+                payer.setFirstName("Carlos");
+                payer.setLastName("Ruiz");
+                InitPaymentRequest.AddressDto addrDto = new InitPaymentRequest.AddressDto();
+                addrDto.setCityName("Medellín");
+                addrDto.setNeighborhood("El Poblado");
+                addrDto.setZipCode("050021");
+                addrDto.setStreetName("Carrera 43A");
+                addrDto.setStreetNumber("1-50");
+                payer.setAddress(addrDto);
+                request.setPayer(payer);
+
+                var daviProps = new MercadoPagoProperties.DaviviendaAccountProperties();
+                daviProps.setAccessToken("TEST-DAVI-ACCESS-TOKEN");
+                daviProps.setPublicKey("TEST-DAVI-PUBLIC-KEY");
+                daviProps.setStatementDescriptor("BiteUp DAVI");
+                daviProps.setDiscountPercentage(new BigDecimal("10.00"));
+
+                when(mercadoPagoProperties.getDavivienda()).thenReturn(daviProps);
+                when(mercadoPagoProperties.getDaviviendaDiscountPercentage()).thenReturn(new BigDecimal("10.00"));
+                when(mercadoPagoProperties.resolveStatementDescriptor(
+                                com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.DAVIVIENDA_10))
+                                .thenReturn("BiteUp DAVI");
+
+                when(pedidoPagoRepository.save(any(PedidoPago.class)))
+                                .thenAnswer(invocation -> invocation.getArgument(0));
+                when(pedidoPagoRepository.findByUsuarioId(anyLong())).thenReturn(Collections.emptyList());
+
+                MpOrderResponse mockResp = new MpOrderResponse();
+                mockResp.setId("MP-ORD-DAVI-REQ-ADDR");
+                when(mercadoPagoClient.createOrder(any(MpOrderRequest.class), any(), any(), any(), any()))
+                                .thenReturn(mockResp);
+
+                mercadoPagoService.initiateOrder(request, "1", 32L);
+
+                ArgumentCaptor<MpOrderRequest> captor = ArgumentCaptor.forClass(MpOrderRequest.class);
+                ArgumentCaptor<com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount> accountCaptor = ArgumentCaptor
+                                .forClass(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.class);
+                verify(mercadoPagoClient).createOrder(captor.capture(), eq("1"), eq(32L), any(),
+                                accountCaptor.capture());
+
+                assertEquals(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.DAVIVIENDA_10,
+                                accountCaptor.getValue());
+                var addr = captor.getValue().getPayer().getAddress();
+                assertNotNull(addr);
+                assertEquals("Medellín", addr.getCity());
+                assertEquals("El Poblado", addr.getNeighborhood());
+                assertEquals("050021", addr.getZipCode());
+                assertEquals("Carrera 43A", addr.getStreetName());
+                assertEquals("1-50", addr.getStreetNumber());
+        }
+
+        @Test
+        @DisplayName("initiateOrder con cuenta Davivienda incluye dirección real del cliente desde Auth igual que cuenta inicial")
+        void initiateOrder_CuentaDavivienda_IncluyeDireccionDesdeAuth() {
+                InitPaymentRequest request = new InitPaymentRequest();
+                request.setPedidoId(202L);
+                request.setMonto(new BigDecimal("45000.00"));
+                request.setTipoPagoId(1);
+                request.setEsDescuentoDavivienda(true);
+                request.setCuenta("davivienda");
+
+                var daviProps = new MercadoPagoProperties.DaviviendaAccountProperties();
+                daviProps.setAccessToken("TEST-DAVI-ACCESS-TOKEN");
+                daviProps.setPublicKey("TEST-DAVI-PUBLIC-KEY");
+                daviProps.setStatementDescriptor("BiteUp DAVI");
+                daviProps.setDiscountPercentage(new BigDecimal("10.00"));
+
+                when(mercadoPagoProperties.getDavivienda()).thenReturn(daviProps);
+                when(mercadoPagoProperties.getDaviviendaDiscountPercentage()).thenReturn(new BigDecimal("10.00"));
+                when(mercadoPagoProperties.resolveStatementDescriptor(
+                                com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.DAVIVIENDA_10))
+                                .thenReturn("BiteUp DAVI");
+
+                UserClientResponse mockUser = UserClientResponse.builder()
+                                .usuarioId(31L)
+                                .email("davi@example.com")
+                                .nombres("Laura")
+                                .apellidos("Pérez")
+                                .telefono("3001234567")
+                                .numeroDocumento("1098765432")
+                                .direccion("Calle 85 # 12-30")
+                                .ciudad("Bogotá")
+                                .codigoPostal("110221")
+                                .build();
+                when(authServiceClient.getUsuario(31L)).thenReturn(Optional.of(mockUser));
+                when(pedidoPagoRepository.save(any(PedidoPago.class)))
+                                .thenAnswer(invocation -> invocation.getArgument(0));
+                when(pedidoPagoRepository.findByUsuarioId(31L)).thenReturn(Collections.emptyList());
+
+                MpOrderResponse mockResp = new MpOrderResponse();
+                mockResp.setId("MP-ORD-DAVI-ADDR");
+                mockResp.setCheckoutUrl("https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=daviaddr");
+                when(mercadoPagoClient.createOrder(any(MpOrderRequest.class), any(), any(), any(), any()))
+                                .thenReturn(mockResp);
+
+                mercadoPagoService.initiateOrder(request, "1", 31L);
+
+                ArgumentCaptor<MpOrderRequest> captor = ArgumentCaptor.forClass(MpOrderRequest.class);
+                ArgumentCaptor<com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount> accountCaptor = ArgumentCaptor
+                                .forClass(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.class);
+                verify(mercadoPagoClient).createOrder(captor.capture(), eq("1"), eq(31L), any(),
+                                accountCaptor.capture());
+
+                assertEquals(com.beathub.multiarenas.delivery.payment.config.MercadoPagoAccount.DAVIVIENDA_10,
+                                accountCaptor.getValue());
+                var addr = captor.getValue().getPayer().getAddress();
+                assertNotNull(addr);
+                assertEquals("Bogotá", addr.getCity());
+                assertEquals("Bogotá", addr.getNeighborhood());
+                assertEquals("110221", addr.getZipCode());
+                assertEquals("Calle 85", addr.getStreetName());
+                assertEquals("12-30", addr.getStreetNumber());
+        }
+
+        @Test
         void initiateOrder_StandardAccountRevertsPreviousDaviviendaDiscount() {
                 InitPaymentRequest request = new InitPaymentRequest();
                 request.setPedidoId(201L);

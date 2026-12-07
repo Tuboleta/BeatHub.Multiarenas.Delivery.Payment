@@ -577,4 +577,51 @@ class GrupoPagoServiceTest {
         assertEquals(2, u3.getEstadoId());
         verify(orderingClient).updateOrderStatus(eq(547L), eq(2), any(), any(), eq("GRP-B83F31"), any(), eq(new BigDecimal("111670.00")), eq("Vaca"));
     }
+
+    @Test
+    @DisplayName("obtenerPorCodigo re-sincroniza pagos Mercado Pago en estado RECHAZADO reciente por reintento con otra tarjeta")
+    void obtenerPorCodigo_ResincronizaPagoMpRechazadoReciente() {
+        GrupoPago gp = GrupoPago.builder()
+                .id(41L)
+                .codigoUnico("GRP-035E1A")
+                .nombre("PARCHE CONCIERTO")
+                .arenaId("1")
+                .pedidoId(578L)
+                .modalidadDivision("POR_PARTES_IGUALES")
+                .cantidadPersonas(3)
+                .montoPreasignado(new BigDecimal("47767.00"))
+                .valorTotal(new BigDecimal("143300.00"))
+                .totalPagado(new BigDecimal("95534.00"))
+                .saldoPendiente(new BigDecimal("47766.00"))
+                .estadoId(1)
+                .creacionUsuario(10L)
+                .build();
+
+        GrupoPagoUsuario u3 = GrupoPagoUsuario.builder()
+                .id(3L).grupoPago(gp).usuarioId(20L).montoAsignado(new BigDecimal("47767.00"))
+                .montoPagado(BigDecimal.ZERO).esLider(false).estadoId(1).build();
+
+        var pagoRechazadoReciente = com.beathub.multiarenas.delivery.payment.entity.PedidoPago.builder()
+                .id(950L)
+                .pedidoId(578L)
+                .arenaId("1")
+                .usuarioId(20L)
+                .grupoPagoUsuario(u3)
+                .pasarelaId(1)
+                .mpOrderId("ORD01TEST578")
+                .monto(new BigDecimal("47766.00"))
+                .estadoId(com.beathub.multiarenas.delivery.payment.entity.PedidoPago.ESTADO_RECHAZADO)
+                .creacionFecha(java.time.LocalDateTime.now().minusMinutes(5))
+                .build();
+
+        when(grupoPagoRepository.findByCodigoUnico("GRP-035E1A")).thenReturn(Optional.of(gp));
+        when(grupoPagoRepository.findById(41L)).thenReturn(Optional.of(gp));
+        when(pedidoPagoRepository.findByGrupoPagoUsuario_GrupoPago_Id(41L)).thenReturn(List.of(pagoRechazadoReciente));
+        when(pedidoPagoRepository.findByPedidoId(578L)).thenReturn(List.of(pagoRechazadoReciente));
+        when(grupoPagoUsuarioRepository.findByGrupoPagoId(41L)).thenReturn(List.of(u3));
+
+        grupoPagoService.obtenerPorCodigo("GRP-035E1A", 10L);
+
+        verify(paymentService).queryPaymentStatus(950L, "1", 20L);
+    }
 }

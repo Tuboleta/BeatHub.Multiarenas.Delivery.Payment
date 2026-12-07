@@ -374,11 +374,21 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
                 }
             }
 
+            LocalDateTime retryCutoff = LocalDateTime.now().minusMinutes(60);
             for (PedidoPago p : pagos) {
-                if (p.getEstadoId() != null
-                        && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1)) {
-                    log.info("[GrupoPago] Sincronizando transacción pendiente #{} para grupo {} (pedido #{})",
-                            p.getId(), grupoPago.getCodigoUnico(), grupoPago.getPedidoId());
+                boolean esIniciado = p.getEstadoId() != null
+                        && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1);
+                // En Mercado Pago Checkout Pro, tras un rechazo con tarjeta (ej. cc_rejected_other_reason),
+                // el usuario puede pagar inmediatamente con otra tarjeta sobre la misma orden/referencia.
+                boolean esRechazadoRecienteMp = p.getEstadoId() != null
+                        && (p.getEstadoId() == PedidoPago.ESTADO_RECHAZADO || p.getEstadoId() == 3)
+                        && (Integer.valueOf(com.beathub.multiarenas.delivery.payment.service.IntegrationAuditService.SERVICIO_MERCADOPAGO)
+                                .equals(p.getPasarelaId()) || p.getMpOrderId() != null)
+                        && (p.getCreacionFecha() == null || !p.getCreacionFecha().isBefore(retryCutoff));
+
+                if (esIniciado || esRechazadoRecienteMp) {
+                    log.info("[GrupoPago] Sincronizando transacción #{} (estado={}) para grupo {} (pedido #{})",
+                            p.getId(), p.getEstadoId(), grupoPago.getCodigoUnico(), grupoPago.getPedidoId());
                     try {
                         paymentService.queryPaymentStatus(p.getId(), p.getArenaId(), p.getUsuarioId());
                     } catch (Exception ex) {

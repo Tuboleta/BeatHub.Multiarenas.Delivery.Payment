@@ -1051,44 +1051,78 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         if (pagos.isEmpty()) {
             throw new ResourceNotFoundException("No se encontró registro de pago para el pedido " + pedidoId);
         }
+        LocalDateTime retryCutoff = LocalDateTime.now().minusMinutes(60);
+        PaymentStatusResponse approvedResponse = null;
         PaymentStatusResponse lastResponse = null;
         for (PedidoPago p : pagos) {
-            if (p.getEstadoId() != null && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1)) {
-                lastResponse = syncAndMapOrderStatus(p, arenaId, usuarioId);
+            if (isSyncableStatus(p, retryCutoff)) {
+                PaymentStatusResponse resp = syncAndMapOrderStatus(p, arenaId, usuarioId, false);
+                lastResponse = resp;
+                if (resp != null && (Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(resp.getEstadoId())
+                        || Integer.valueOf(2).equals(resp.getEstadoId()))) {
+                    approvedResponse = resp;
+                }
             }
+        }
+        if (approvedResponse != null) {
+            return approvedResponse;
         }
         if (lastResponse == null) {
             PedidoPago masReciente = pagos.get(pagos.size() - 1);
-            lastResponse = syncAndMapOrderStatus(masReciente, arenaId, usuarioId);
+            lastResponse = syncAndMapOrderStatus(masReciente, arenaId, usuarioId, false);
         }
         return lastResponse;
     }
 
+    private boolean isSyncableStatus(PedidoPago p, LocalDateTime retryCutoff) {
+        if (p == null || p.getEstadoId() == null) {
+            return false;
+        }
+        int st = p.getEstadoId();
+        if (st == PedidoPago.ESTADO_INICIADO || st == 1) {
+            return true;
+        }
+        // En Mercado Pago Checkout Pro, tras un rechazo (ej. cc_rejected_other_reason),
+        // el usuario puede reintentar con otra tarjeta en la misma sesión/orden.
+        if (st == PedidoPago.ESTADO_RECHAZADO || st == 3) {
+            return p.getCreacionFecha() == null || !p.getCreacionFecha().isBefore(retryCutoff);
+        }
+        return false;
+    }
+
+    private boolean isApprovedEstado(Integer estadoId) {
+        return Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(estadoId) || Integer.valueOf(2).equals(estadoId);
+    }
+
     private PaymentStatusResponse syncAndMapOrderStatus(PedidoPago pedidoPago, String arenaId, Long usuarioId) {
+        return syncAndMapOrderStatus(pedidoPago, arenaId, usuarioId, false);
+    }
+
+    private PaymentStatusResponse syncAndMapOrderStatus(PedidoPago pedidoPago, String arenaId, Long usuarioId,
+            boolean bypassCooldown) {
         String resolvedMedioPago = null;
         String resolvedTerminal = "MERCADOPAGO";
 
         // Cortocircuito defensivo: si el pago ya está aprobado o reversado en base de
-        // datos, evitar
-        // llamadas síncronas a Mercado Pago
-        boolean yaAprobado = Integer.valueOf(2).equals(pedidoPago.getEstadoId())
-                || Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(pedidoPago.getEstadoId())
+        // datos, evitar llamadas síncronas a Mercado Pago
+        boolean yaAprobado = isApprovedEstado(pedidoPago.getEstadoId())
                 || Integer.valueOf(PedidoPago.ESTADO_REVERSADO).equals(pedidoPago.getEstadoId());
 
-        // Throttle ligero por pedidoPagoId para evitar tormentas de polling hacia
-        // Mercado Pago
-        // en eventos masivos (el Webhook actualiza la BD inmediatamente al recibir
-        // confirmación)
+        // Throttle ligero por pedidoPagoId para polling del frontend (los Webhooks
+        // SIEMPRE hacen bypass)
         boolean enCooldown = false;
         Long pagoIdKey = pedidoPago.getId();
         if (!yaAprobado && pagoIdKey != null) {
             long nowMs = System.currentTimeMillis();
-            Long lastSyncMs = lastExternalSyncByPagoId.get(pagoIdKey);
-            if (lastSyncMs != null && (nowMs - lastSyncMs) < EXTERNAL_SYNC_COOLDOWN_MS) {
-                enCooldown = true;
-                log.debug("[MercadoPagoServiceImpl] Omitiendo consulta externa por cooldown ({}ms) para pagoId={}",
-                        (nowMs - lastSyncMs), pagoIdKey);
-            } else {
+            if (!bypassCooldown) {
+                Long lastSyncMs = lastExternalSyncByPagoId.get(pagoIdKey);
+                if (lastSyncMs != null && (nowMs - lastSyncMs) < EXTERNAL_SYNC_COOLDOWN_MS) {
+                    enCooldown = true;
+                    log.debug("[MercadoPagoServiceImpl] Omitiendo consulta externa por cooldown ({}ms) para pagoId={}",
+                            (nowMs - lastSyncMs), pagoIdKey);
+                }
+            }
+            if (!enCooldown) {
                 if (lastExternalSyncByPagoId.size() >= MAX_SYNC_CACHE_ENTRIES) {
                     lastExternalSyncByPagoId.clear();
                 }
@@ -1098,6 +1132,11 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
 
         if (!yaAprobado && !enCooldown) {
             boolean sincronizado = false;
+            Integer candidateEstadoId = null;
+            String candidateRawStatus = null;
+            String candidateStatusDetail = null;
+            String candidateMedioPago = null;
+            String candidateTerminal = "MERCADOPAGO";
 
             // 1. Si cuenta con mpOrderId (flujo principal de Mercado Pago Orders / Checkout
             // Pro), consultar orden directamente
@@ -1115,10 +1154,6 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                         String evalStatusDetail = statusDetail;
 
                         if (firstPayment != null) {
-                            if (pedidoPago.getMpPaymentId() == null
-                                    || !Integer.valueOf(2).equals(pedidoPago.getEstadoId())) {
-                                pedidoPago.setMpPaymentId(firstPayment.getId());
-                            }
                             String authCode = firstPayment.resolveAuthorizationCode();
                             if (authCode != null && !authCode.isBlank()) {
                                 pedidoPago.setAuthCode(authCode);
@@ -1132,11 +1167,14 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             }
                         }
 
-                        pedidoPago.setActionCode(evalStatus);
-                        pedidoPago.setActionCodeDescription(evalStatusDetail);
-
                         int newEstadoId = mapMpStatusToEstadoId(evalStatus, evalStatusDetail);
                         if (newEstadoId == PedidoPago.ESTADO_APROBADO) {
+                            if (firstPayment != null && firstPayment.getId() != null
+                                    && !firstPayment.getId().isBlank()) {
+                                pedidoPago.setMpPaymentId(firstPayment.getId());
+                            }
+                            pedidoPago.setActionCode(evalStatus);
+                            pedidoPago.setActionCodeDescription(evalStatusDetail);
                             BigDecimal mpAmount = (firstPayment != null && firstPayment.getPaidAmount() != null)
                                     ? firstPayment.getPaidAmount()
                                     : (firstPayment != null && firstPayment.getAmount() != null
@@ -1145,13 +1183,23 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             validatePaymentIntegrity(pedidoPago, mpAmount, mpOrder.getCurrencyId(),
                                     mpOrder.getExternalReference(), "v1/orders:" + pedidoPago.getMpOrderId());
                             syncRoundedMontoIfZeroDecimal(pedidoPago, mpAmount, mpOrder.getCurrencyId());
-                        }
-                        applyStateTransition(pedidoPago, newEstadoId, evalStatus, evalStatusDetail, resolvedMedioPago,
-                                resolvedTerminal);
-
-                        if (Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(pedidoPago.getEstadoId())
-                                || Integer.valueOf(2).equals(pedidoPago.getEstadoId())) {
-                            sincronizado = true;
+                            applyStateTransition(pedidoPago, newEstadoId, evalStatus, evalStatusDetail,
+                                    resolvedMedioPago, resolvedTerminal);
+                            if (isApprovedEstado(pedidoPago.getEstadoId())) {
+                                sincronizado = true;
+                            }
+                        } else {
+                            // No sobrescribir mpPaymentId existente (p. ej. de un reintento con otra
+                            // tarjeta)
+                            // ni emitir rechazo todavía antes de verificar pasos 2 y 3
+                            if (firstPayment != null && pedidoPago.getMpPaymentId() == null) {
+                                pedidoPago.setMpPaymentId(firstPayment.getId());
+                            }
+                            candidateEstadoId = newEstadoId;
+                            candidateRawStatus = evalStatus;
+                            candidateStatusDetail = evalStatusDetail;
+                            candidateMedioPago = resolvedMedioPago;
+                            candidateTerminal = resolvedTerminal;
                         }
                     }
                 } catch (Exception ex) {
@@ -1161,35 +1209,42 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
 
             // 2. Si aún no está aprobado y cuenta con mpPaymentId (notificaciones directas
-            // de pago o tokenización)
+            // de pago, reintento con otra tarjeta o tokenización)
             if (!sincronizado && pedidoPago.getMpPaymentId() != null && !pedidoPago.getMpPaymentId().isBlank()) {
                 try {
                     MpPaymentDetailResponse paymentDetail = mercadoPagoClient.getPayment(pedidoPago.getMpPaymentId(),
                             arenaId, usuarioId, pedidoPago.resolveMpAccount());
                     if (paymentDetail != null) {
-                        pedidoPago.setActionCode(paymentDetail.getStatus());
-                        pedidoPago.setActionCodeDescription(paymentDetail.getStatusDetail());
                         String authCode = paymentDetail.resolveAuthorizationCode();
                         if (authCode != null && !authCode.isBlank()) {
                             pedidoPago.setAuthCode(authCode);
                         }
-                        resolvedMedioPago = paymentDetail.resolveFriendlyPaymentName();
+                        String detailMedioPago = paymentDetail.resolveFriendlyPaymentName();
+                        if (detailMedioPago != null && !detailMedioPago.isBlank()) {
+                            resolvedMedioPago = detailMedioPago;
+                        }
 
                         int newEstadoId = mapMpStatusToEstadoId(paymentDetail.getStatus(),
                                 paymentDetail.getStatusDetail());
                         if (newEstadoId == PedidoPago.ESTADO_APROBADO) {
+                            pedidoPago.setActionCode(paymentDetail.getStatus());
+                            pedidoPago.setActionCodeDescription(paymentDetail.getStatusDetail());
                             validatePaymentIntegrity(pedidoPago, paymentDetail.getTransactionAmount(),
                                     paymentDetail.getCurrencyId(), paymentDetail.getExternalReference(),
                                     "v1/payments:" + pedidoPago.getMpPaymentId());
                             syncRoundedMontoIfZeroDecimal(pedidoPago, paymentDetail.getTransactionAmount(),
                                     paymentDetail.getCurrencyId());
-                        }
-                        applyStateTransition(pedidoPago, newEstadoId, paymentDetail.getStatus(),
-                                paymentDetail.getStatusDetail(), resolvedMedioPago);
-
-                        if (Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(pedidoPago.getEstadoId())
-                                || Integer.valueOf(2).equals(pedidoPago.getEstadoId())) {
-                            sincronizado = true;
+                            applyStateTransition(pedidoPago, newEstadoId, paymentDetail.getStatus(),
+                                    paymentDetail.getStatusDetail(), resolvedMedioPago);
+                            if (isApprovedEstado(pedidoPago.getEstadoId())) {
+                                sincronizado = true;
+                            }
+                        } else {
+                            candidateEstadoId = newEstadoId;
+                            candidateRawStatus = paymentDetail.getStatus();
+                            candidateStatusDetail = paymentDetail.getStatusDetail();
+                            candidateMedioPago = resolvedMedioPago;
+                            candidateTerminal = "MERCADOPAGO";
                         }
                     }
                 } catch (Exception ex) {
@@ -1199,7 +1254,8 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             }
 
             // 3. Fallback fundamental: buscar pago por referencia externa de Mercado Pago
-            // (MP-ORD-...)
+            // (MP-ORD-...) — prioriza cualquier pago aprobado si el usuario reintentó con
+            // otra tarjeta
             if (!sincronizado && pedidoPago.getReferenciaPago() != null && !pedidoPago.getReferenciaPago().isBlank()) {
                 try {
                     List<MpPaymentDetailResponse> payments = mercadoPagoClient
@@ -1211,31 +1267,54 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                                         item.getStatusDetail()) == PedidoPago.ESTADO_APROBADO)
                                 .findFirst()
                                 .orElse(payments.get(payments.size() - 1));
-                        if (pedidoPago.getMpPaymentId() == null
-                                || !Integer.valueOf(2).equals(pedidoPago.getEstadoId())) {
-                            pedidoPago.setMpPaymentId(p.getId());
-                        }
-                        pedidoPago.setActionCode(p.getStatus());
-                        pedidoPago.setActionCodeDescription(p.getStatusDetail());
                         String authCode = p.resolveAuthorizationCode();
                         if (authCode != null && !authCode.isBlank()) {
                             pedidoPago.setAuthCode(authCode);
                         }
-                        resolvedMedioPago = p.resolveFriendlyPaymentName();
+                        String searchMedioPago = p.resolveFriendlyPaymentName();
+                        if (searchMedioPago != null && !searchMedioPago.isBlank()) {
+                            resolvedMedioPago = searchMedioPago;
+                        }
 
                         int newEstadoId = mapMpStatusToEstadoId(p.getStatus(), p.getStatusDetail());
                         if (newEstadoId == PedidoPago.ESTADO_APROBADO) {
+                            if (p.getId() != null && !p.getId().isBlank()) {
+                                pedidoPago.setMpPaymentId(p.getId());
+                            }
+                            pedidoPago.setActionCode(p.getStatus());
+                            pedidoPago.setActionCodeDescription(p.getStatusDetail());
                             validatePaymentIntegrity(pedidoPago, p.getTransactionAmount(), p.getCurrencyId(),
                                     p.getExternalReference(), "v1/payments/search:" + p.getId());
                             syncRoundedMontoIfZeroDecimal(pedidoPago, p.getTransactionAmount(), p.getCurrencyId());
+                            applyStateTransition(pedidoPago, newEstadoId, p.getStatus(), p.getStatusDetail(),
+                                    resolvedMedioPago);
+                            if (isApprovedEstado(pedidoPago.getEstadoId())) {
+                                sincronizado = true;
+                            }
+                        } else {
+                            if (pedidoPago.getMpPaymentId() == null && p.getId() != null && !p.getId().isBlank()) {
+                                pedidoPago.setMpPaymentId(p.getId());
+                            }
+                            candidateEstadoId = newEstadoId;
+                            candidateRawStatus = p.getStatus();
+                            candidateStatusDetail = p.getStatusDetail();
+                            candidateMedioPago = resolvedMedioPago;
+                            candidateTerminal = "MERCADOPAGO";
                         }
-                        applyStateTransition(pedidoPago, newEstadoId, p.getStatus(), p.getStatusDetail(),
-                                resolvedMedioPago);
                     }
                 } catch (Exception ex) {
                     log.warn("[MercadoPagoServiceImpl] Error buscando pago por referencia {}: {}",
                             pedidoPago.getReferenciaPago(), ex.getMessage());
                 }
+            }
+
+            // 4. Si ninguno de los 3 pasos confirmó aprobación, aplicar el estado candidato
+            // una sola vez
+            if (!sincronizado && candidateEstadoId != null) {
+                pedidoPago.setActionCode(candidateRawStatus);
+                pedidoPago.setActionCodeDescription(candidateStatusDetail);
+                applyStateTransition(pedidoPago, candidateEstadoId, candidateRawStatus, candidateStatusDetail,
+                        candidateMedioPago, candidateTerminal);
             }
         }
 
@@ -1492,13 +1571,16 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
         String mpStatus = mpResp.getStatus();
         boolean isApproved = "processed".equalsIgnoreCase(mpStatus) || "approved".equalsIgnoreCase(mpStatus);
 
+        String friendlyTokenRejection = isApproved ? null
+                : translateMpRejectionDetail(mpResp.getStatusDetail(),
+                        "No se pudo procesar el pago con tu tarjeta guardada. Intenta con otro medio de pago.");
+
         if (isApproved) {
             onPaymentApproved(pedidoPago, "Cobro One-Click procesado exitosamente por Mercado Pago",
                     pedidoPago.getAuthCode(), "MERCADOPAGO");
         } else {
             pedidoPago.setEstadoId(PedidoPago.ESTADO_RECHAZADO); // 24: Rechazado (Flujo 5)
-            pedidoPago.setErrorMessage(mpResp.getStatusDetail() != null ? mpResp.getStatusDetail()
-                    : "Pago recurrente no aprobado: " + mpStatus);
+            pedidoPago.setErrorMessage(friendlyTokenRejection);
             pedidoPagoRepository.save(pedidoPago);
         }
 
@@ -1514,7 +1596,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 .authCode(pedidoPago.getAuthCode())
                 .actionCode(mpResp.getStatus())
                 .mensaje(isApproved ? "Pago realizado exitosamente con tarjeta guardada"
-                        : "Pago rechazado: " + mpResp.getStatusDetail())
+                        : friendlyTokenRejection)
                 .requiere3ds(false)
                 .fechaPago(pedidoPago.getFechaPago())
                 .build();
@@ -1777,11 +1859,11 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             log.info("[MercadoPago Webhook] Reconciliando pedido pago #{} (Estado actual: {}) para orden/pago MP {}",
                     pedidoPago.getId(), pedidoPago.getEstadoId(), orderId);
             if (orderId.matches("\\d+")
-                    && (pedidoPago.getMpPaymentId() == null || !Integer.valueOf(2).equals(pedidoPago.getEstadoId()))) {
+                    && (pedidoPago.getMpPaymentId() == null || !isApprovedEstado(pedidoPago.getEstadoId()))) {
                 pedidoPago.setMpPaymentId(orderId);
                 pedidoPagoRepository.save(pedidoPago);
             }
-            syncAndMapOrderStatus(pedidoPago, pedidoPago.getArenaId(), pedidoPago.getUsuarioId());
+            syncAndMapOrderStatus(pedidoPago, pedidoPago.getArenaId(), pedidoPago.getUsuarioId(), true);
         } else {
             // A. Si el evento es un pago o el ID es puramente numérico, consultar
             // getPayment
@@ -1805,13 +1887,36 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                                 .orElse(null);
                         if (porRef != null) {
                             log.info(
-                                    "[MercadoPago Webhook] PedidoPago #{} localizado por external_reference de pago: {}",
-                                    porRef.getId(), mpPayment.getExternalReference());
-                            if (porRef.getMpPaymentId() == null || !Integer.valueOf(2).equals(porRef.getEstadoId())) {
+                                    "[MercadoPago Webhook] PedidoPago #{} localizado por external_reference de pago: {} (paymentId={}, status={})",
+                                    porRef.getId(), mpPayment.getExternalReference(), orderId, mpPayment.getStatus());
+                            if (porRef.getMpPaymentId() == null || !isApprovedEstado(porRef.getEstadoId())) {
                                 porRef.setMpPaymentId(orderId);
                                 pedidoPagoRepository.save(porRef);
                             }
-                            syncAndMapOrderStatus(porRef, porRef.getArenaId(), porRef.getUsuarioId());
+                            int webhookEstadoId = mapMpStatusToEstadoId(mpPayment.getStatus(),
+                                    mpPayment.getStatusDetail());
+                            if (!isApprovedEstado(porRef.getEstadoId())
+                                    && webhookEstadoId == PedidoPago.ESTADO_APROBADO) {
+                                // Aplicar directamente la aprobación ya confirmada por getPayment sin
+                                // arriesgar que v1/orders o /v1/payments/search devuelvan un intento previo
+                                // rechazado
+                                porRef.setMpPaymentId(orderId);
+                                porRef.setActionCode(mpPayment.getStatus());
+                                porRef.setActionCodeDescription(mpPayment.getStatusDetail());
+                                String authCode = mpPayment.resolveAuthorizationCode();
+                                if (authCode != null && !authCode.isBlank()) {
+                                    porRef.setAuthCode(authCode);
+                                }
+                                validatePaymentIntegrity(porRef, mpPayment.getTransactionAmount(),
+                                        mpPayment.getCurrencyId(), mpPayment.getExternalReference(),
+                                        "webhook/v1/payments:" + orderId);
+                                syncRoundedMontoIfZeroDecimal(porRef, mpPayment.getTransactionAmount(),
+                                        mpPayment.getCurrencyId());
+                                applyStateTransition(porRef, PedidoPago.ESTADO_APROBADO, mpPayment.getStatus(),
+                                        mpPayment.getStatusDetail(), mpPayment.resolveFriendlyPaymentName());
+                            } else {
+                                syncAndMapOrderStatus(porRef, porRef.getArenaId(), porRef.getUsuarioId(), true);
+                            }
                             return;
                         }
                     }
@@ -1844,7 +1949,7 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                             porRef.setMpOrderId(orderId);
                             pedidoPagoRepository.save(porRef);
                         }
-                        syncAndMapOrderStatus(porRef, porRef.getArenaId(), porRef.getUsuarioId());
+                        syncAndMapOrderStatus(porRef, porRef.getArenaId(), porRef.getUsuarioId(), true);
                     }
                 }
             } catch (Exception ex) {
@@ -2113,38 +2218,95 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
             return;
         }
 
+        boolean stateChanged = !Integer.valueOf(newEstadoId).equals(currentEstadoId);
         String effectiveTerminal = (terminalCode != null && !terminalCode.isBlank()) ? terminalCode : "MERCADOPAGO";
         if (newEstadoId == PedidoPago.ESTADO_APROBADO || newEstadoId == 2) {
             onPaymentApproved(pedidoPago, "Pago aprobado por Mercado Pago", pedidoPago.getAuthCode(),
                     effectiveTerminal, resolvedMedioPago);
         } else if (newEstadoId == PedidoPago.ESTADO_REVERSADO || newEstadoId == 4) {
+            String friendlyMsg = translateMpRejectionDetail(statusDetail, "Reembolso procesado en Mercado Pago");
             pedidoPago.setEstadoId(PedidoPago.ESTADO_REVERSADO);
-            pedidoPago.setErrorMessage(statusDetail != null ? statusDetail : "Reembolso procesado en Mercado Pago");
+            pedidoPago.setErrorMessage(friendlyMsg);
             pedidoPagoRepository.save(pedidoPago);
-            try {
-                orderingClient.updateOrderStatus(pedidoPago.getPedidoId(), PedidoPago.ESTADO_REVERSADO,
-                        "Pedido reembolsado/reversado en Mercado Pago", null);
-            } catch (Exception ex) {
-                log.warn("No se pudo notificar reembolso a Ordering para pedido #{}: {}", pedidoPago.getPedidoId(),
-                        ex.getMessage());
+            if (stateChanged) {
+                try {
+                    orderingClient.updateOrderStatus(pedidoPago.getPedidoId(), PedidoPago.ESTADO_REVERSADO,
+                            "Pedido reembolsado/reversado en Mercado Pago", null);
+                } catch (Exception ex) {
+                    log.warn("No se pudo notificar reembolso a Ordering para pedido #{}: {}", pedidoPago.getPedidoId(),
+                            ex.getMessage());
+                }
+                notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_REVERSADO, "Pago Reembolsado", friendlyMsg);
             }
-            notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_REVERSADO, "Pago Reembolsado", statusDetail);
         } else if (newEstadoId == PedidoPago.ESTADO_RECHAZADO || newEstadoId == 3) {
+            String friendlyMsg = translateMpRejectionDetail(statusDetail,
+                    "Tu entidad bancaria rechazó el pago. Intenta nuevamente con otra tarjeta o medio de pago.");
             pedidoPago.setEstadoId(PedidoPago.ESTADO_RECHAZADO);
-            pedidoPago.setErrorMessage(statusDetail != null ? statusDetail : "Pago rechazado por Mercado Pago");
+            pedidoPago.setErrorMessage(friendlyMsg);
             pedidoPagoRepository.save(pedidoPago);
-            notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_RECHAZADO, "Pago Rechazado", statusDetail);
+            if (stateChanged) {
+                notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_RECHAZADO, "Pago Rechazado", friendlyMsg);
+            }
         } else if (newEstadoId == PedidoPago.ESTADO_ANULADO || newEstadoId == 5) {
+            String friendlyMsg = translateMpRejectionDetail(statusDetail,
+                    "La transacción fue cancelada o expiró antes de completarse.");
             pedidoPago.setEstadoId(PedidoPago.ESTADO_ANULADO);
-            pedidoPago
-                    .setErrorMessage(statusDetail != null ? statusDetail : "Pago cancelado o anulado por Mercado Pago");
+            pedidoPago.setErrorMessage(friendlyMsg);
             pedidoPagoRepository.save(pedidoPago);
-            notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_ANULADO, "Pago Cancelado", statusDetail);
+            if (stateChanged) {
+                notificarCambioEstado(pedidoPago, PedidoPago.ESTADO_ANULADO, "Pago Cancelado", friendlyMsg);
+            }
         } else {
             // PedidoPago.ESTADO_INICIADO (22)
             pedidoPago.setEstadoId(PedidoPago.ESTADO_INICIADO);
             pedidoPagoRepository.save(pedidoPago);
         }
+    }
+
+    static String translateMpRejectionDetail(String statusDetail, String fallback) {
+        if (statusDetail == null || statusDetail.isBlank()) {
+            return fallback;
+        }
+        String code = statusDetail.trim().toLowerCase(Locale.ROOT);
+        return switch (code) {
+            case "cc_rejected_other_reason" ->
+                "Tu entidad bancaria rechazó el pago. Intenta con otra tarjeta o medio de pago.";
+            case "cc_rejected_insufficient_amount" ->
+                "Fondos insuficientes en la tarjeta. Intenta con otro medio de pago.";
+            case "cc_rejected_bad_filled_security_code" ->
+                "Código de seguridad (CVV) incorrecto. Verifica los datos de tu tarjeta.";
+            case "cc_rejected_bad_filled_date" ->
+                "Fecha de vencimiento de la tarjeta incorrecta. Verifica e intenta de nuevo.";
+            case "cc_rejected_bad_filled_card_number" ->
+                "Número de tarjeta incorrecto. Verifica e intenta nuevamente.";
+            case "cc_rejected_bad_filled_other" ->
+                "Revisa los datos de tu tarjeta e intenta nuevamente.";
+            case "cc_rejected_call_for_authorize" ->
+                "Debes autorizar este pago con tu banco o intentar con otra tarjeta.";
+            case "cc_rejected_card_disabled" ->
+                "Tu tarjeta no está habilitada para pagos en línea. Contacta a tu banco o usa otra tarjeta.";
+            case "cc_rejected_card_error" ->
+                "No pudimos procesar tu tarjeta. Intenta nuevamente o usa otro medio de pago.";
+            case "cc_rejected_duplicated_payment" ->
+                "Ya se registró un pago reciente por este monto. Espera unos minutos o usa otra tarjeta.";
+            case "cc_rejected_high_risk", "high_risk", "rejected_high_risk", "rejected_by_regulations",
+                    "rejected_by_bank", "cc_rejected_blacklist" ->
+                "El pago fue rechazado por validación de seguridad. Intenta con otro medio de pago.";
+            case "cc_rejected_invalid_installments" ->
+                "Tu tarjeta no admite la cantidad de cuotas seleccionada.";
+            case "cc_rejected_max_attempts" ->
+                "Superaste el límite de intentos permitidos con esta tarjeta. Usa otro medio de pago.";
+            case "cc_rejected_3ds_mandatory", "cc_rejected_3ds_challenge" ->
+                "Tu banco requiere verificación adicional (3DS) para autorizar el pago.";
+            case "expired", "by_collector", "by_payer", "cancelled", "canceled" ->
+                "La transacción fue cancelada o expiró antes de completarse.";
+            default -> {
+                if (code.startsWith("cc_rejected_") || code.startsWith("rejected_") || code.matches("^[a-z0-9_]+$")) {
+                    yield fallback;
+                }
+                yield statusDetail.trim();
+            }
+        };
     }
 
     private void onPaymentApproved(PedidoPago pedidoPago, String detailMessage, String autorizacion, String terminal) {

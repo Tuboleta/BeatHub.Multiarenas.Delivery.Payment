@@ -351,17 +351,32 @@ public class PaymentServiceImpl implements PaymentService {
             throw new ResourceNotFoundException("No se encontró registro de pago para el pedido " + pedidoId);
         }
 
+        LocalDateTime retryCutoff = LocalDateTime.now().minusMinutes(60);
+        PaymentStatusResponse approvedResp = null;
         PaymentStatusResponse lastSyncedResp = null;
         for (PedidoPago p : pagos) {
-            if (p.getEstadoId() != null && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1)) {
-                if (Integer.valueOf(IntegrationAuditService.SERVICIO_MERCADOPAGO).equals(p.getPasarelaId())
-                        || (p.getMpOrderId() != null && !Integer.valueOf(IntegrationAuditService.SERVICIO_CREDIBANCO)
-                                .equals(p.getPasarelaId()))) {
-                    lastSyncedResp = mercadoPagoService.queryOrderStatus(p.getId(), arenaId, usuarioId);
-                } else {
-                    lastSyncedResp = syncAndMapPaymentStatus(p, arenaId, usuarioId);
+            boolean esIniciado = p.getEstadoId() != null
+                    && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1);
+            boolean esMp = Integer.valueOf(IntegrationAuditService.SERVICIO_MERCADOPAGO).equals(p.getPasarelaId())
+                    || (p.getMpOrderId() != null
+                            && !Integer.valueOf(IntegrationAuditService.SERVICIO_CREDIBANCO).equals(p.getPasarelaId()));
+            boolean esRechazadoRecienteMp = esMp && p.getEstadoId() != null
+                    && (p.getEstadoId() == PedidoPago.ESTADO_RECHAZADO || p.getEstadoId() == 3)
+                    && (p.getCreacionFecha() == null || !p.getCreacionFecha().isBefore(retryCutoff));
+
+            if (esIniciado || esRechazadoRecienteMp) {
+                PaymentStatusResponse resp = esMp
+                        ? mercadoPagoService.queryOrderStatus(p.getId(), arenaId, usuarioId)
+                        : syncAndMapPaymentStatus(p, arenaId, usuarioId);
+                lastSyncedResp = resp;
+                if (resp != null && (Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(resp.getEstadoId())
+                        || Integer.valueOf(2).equals(resp.getEstadoId()))) {
+                    approvedResp = resp;
                 }
             }
+        }
+        if (approvedResp != null) {
+            return approvedResp;
         }
         if (lastSyncedResp != null) {
             return lastSyncedResp;

@@ -675,4 +675,113 @@ class MercadoPagoServiceImplTest {
                 assertEquals(BigDecimal.ZERO, gp.getSaldoPendiente());
                 verify(orderingClient).updateOrderStatus(eq(547L), eq(PedidoPago.ESTADO_APROBADO), any(), any(), any(), any(), eq(new BigDecimal("111670.00")), any());
         }
+
+        @Test
+        @DisplayName("Traduce cc_rejected_other_reason a mensaje amigable y aprueba reintento con otra tarjeta sin bloquear por cooldown en webhook")
+        void handleWebhook_ReintentoConOtraTarjetaTrasRechazo_ApruebaSinBloqueoDeCooldown() {
+                var gp = com.beathub.multiarenas.delivery.payment.entity.GrupoPago.builder()
+                                .id(41L)
+                                .codigoUnico("GRP-035E1A")
+                                .nombre("PARCHE CONCIERTO")
+                                .arenaId("1")
+                                .pedidoId(578L)
+                                .cantidadPersonas(3)
+                                .valorTotal(new BigDecimal("143300.00"))
+                                .totalPagado(new BigDecimal("95534.00"))
+                                .saldoPendiente(new BigDecimal("47766.00"))
+                                .estadoId(1)
+                                .build();
+
+                var gpu = com.beathub.multiarenas.delivery.payment.entity.GrupoPagoUsuario.builder()
+                                .id(201L)
+                                .grupoPago(gp)
+                                .usuarioId(20L)
+                                .montoAsignado(new BigDecimal("47767.00"))
+                                .montoPagado(BigDecimal.ZERO)
+                                .esLider(false)
+                                .estadoId(1)
+                                .build();
+
+                var pedidoPago = PedidoPago.builder()
+                                .id(950L)
+                                .pedidoId(578L)
+                                .arenaId("1")
+                                .usuarioId(20L)
+                                .grupoPagoUsuario(gpu)
+                                .pasarelaId(1)
+                                .mpOrderId("ORD01TEST578")
+                                .referenciaPago("MP-ORD-578-3")
+                                .monto(new BigDecimal("47766.00"))
+                                .moneda("COP")
+                                .estadoId(PedidoPago.ESTADO_INICIADO)
+                                .build();
+
+                when(pedidoPagoRepository.findById(950L)).thenReturn(Optional.of(pedidoPago));
+                when(pedidoPagoRepository.findByMpOrderId("22222222")).thenReturn(Optional.empty());
+                when(pedidoPagoRepository.findByReferenciaPago("22222222")).thenReturn(Optional.empty());
+                when(pedidoPagoRepository.findByMpPaymentId("22222222")).thenReturn(Optional.empty());
+                when(pedidoPagoRepository.findByReferenciaPago("MP-ORD-578-3")).thenReturn(Optional.of(pedidoPago));
+                when(pedidoPagoRepository.save(any(PedidoPago.class))).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoUsuarioRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+                when(grupoPagoUsuarioRepository.findByGrupoPagoId(41L)).thenReturn(java.util.List.of(gpu));
+
+                // 1. Primer intento rechazado con cc_rejected_other_reason (activa cooldown de 15s)
+                var rejectedAttempt = new MpOrderResponse.PaymentResponse();
+                rejectedAttempt.setId("11111111");
+                rejectedAttempt.setStatus("rejected");
+                rejectedAttempt.setStatusDetail("cc_rejected_other_reason");
+                rejectedAttempt.setAmount(new BigDecimal("47766"));
+
+                var txRejected = new MpOrderResponse.Transactions();
+                txRejected.setPayments(java.util.List.of(rejectedAttempt));
+
+                MpOrderResponse rejectedOrder = new MpOrderResponse();
+                rejectedOrder.setId("ORD01TEST578");
+                rejectedOrder.setStatus("failed");
+                rejectedOrder.setStatusDetail("cc_rejected_other_reason");
+                rejectedOrder.setCurrencyId("COP");
+                rejectedOrder.setExternalReference("MP-ORD-578-3");
+                rejectedOrder.setTransactions(txRejected);
+
+                when(mercadoPagoClient.getOrder(eq("ORD01TEST578"), any(), any(), any())).thenReturn(rejectedOrder);
+                when(mercadoPagoClient.searchPaymentByExternalReference(eq("MP-ORD-578-3"), any(), any(), any()))
+                                .thenReturn(java.util.List.of());
+
+                var rejectedResp = mercadoPagoService.queryOrderStatus(950L, "1", 20L);
+                assertEquals(PedidoPago.ESTADO_RECHAZADO, rejectedResp.getEstadoId());
+                assertFalse(rejectedResp.getErrorMessage().contains("cc_rejected_other_reason"),
+                                "No debe exponer códigos crudos de Mercado Pago al usuario");
+                assertTrue(rejectedResp.getErrorMessage().toLowerCase().contains("entidad bancaria"));
+
+                // 2. Reintento inmediato con otra tarjeta (misma external_reference) vía webhook dentro del cooldown
+                when(mercadoPagoProperties.getWebhookSecret()).thenReturn("test-secret");
+                when(hmacSignatureService.verifySignature(any(), any(), any())).thenReturn(true);
+
+                var approvedPayment = new com.beathub.multiarenas.delivery.payment.client.dto.mercadopago.MpPaymentDetailResponse();
+                approvedPayment.setId("22222222");
+                approvedPayment.setStatus("approved");
+                approvedPayment.setStatusDetail("accredited");
+                approvedPayment.setExternalReference("MP-ORD-578-3");
+                approvedPayment.setTransactionAmount(new BigDecimal("47766"));
+                approvedPayment.setCurrencyId("COP");
+                approvedPayment.setAuthorizationCode("AUTH-CARD2");
+
+                when(mercadoPagoClient.getPayment(eq("22222222"), any(), any(), any())).thenReturn(approvedPayment);
+
+                String ts = String.valueOf(System.currentTimeMillis() / 1000);
+                mercadoPagoService.processWebhook(
+                                "{\"type\":\"payment\",\"data\":{\"id\":\"22222222\"}}",
+                                "ts=" + ts + ",v1=valid-sig",
+                                "req-123",
+                                "22222222");
+
+                assertEquals(PedidoPago.ESTADO_APROBADO, pedidoPago.getEstadoId());
+                assertEquals("22222222", pedidoPago.getMpPaymentId());
+                assertEquals(2, gpu.getEstadoId());
+                assertEquals(2, gp.getEstadoId());
+                assertEquals(BigDecimal.ZERO, gp.getSaldoPendiente());
+                verify(orderingClient).updateOrderStatus(eq(578L), eq(PedidoPago.ESTADO_APROBADO), any(), any(), any(), any(),
+                                eq(new BigDecimal("143300.00")), any());
+        }
 }

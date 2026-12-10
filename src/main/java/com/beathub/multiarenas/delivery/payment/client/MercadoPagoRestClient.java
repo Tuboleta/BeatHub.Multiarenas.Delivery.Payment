@@ -633,8 +633,10 @@ public class MercadoPagoRestClient {
         String targetUrl = properties.getBaseUrl() + "/v1/card_tokens";
         LocalDateTime startTime = LocalDateTime.now();
         String reqJson = "";
+        String auditReqJson = "";
         try {
             reqJson = objectMapper.writeValueAsString(request);
+            auditReqJson = buildMaskedCardTokenAuditJson(request);
         } catch (Exception ignored) {}
 
         try {
@@ -647,15 +649,36 @@ public class MercadoPagoRestClient {
                     .retrieve()
                     .body(String.class);
 
-            auditService.logExternalCall(IntegrationAuditService.SERVICIO_MERCADOPAGO, arenaId, usuarioId, "MercadoPago_CreateCardToken", reqJson, responseBody, startTime, LocalDateTime.now(), 200, "SUCCESS");
+            auditService.logExternalCall(IntegrationAuditService.SERVICIO_MERCADOPAGO, arenaId, usuarioId, "MercadoPago_CreateCardToken", auditReqJson, responseBody, startTime, LocalDateTime.now(), 200, "SUCCESS");
             return objectMapper.readValue(responseBody, MpCardTokenResponse.class);
         } catch (HttpStatusCodeException ex) {
             String errBody = ex.getResponseBodyAsString();
-            auditService.logExternalCall(IntegrationAuditService.SERVICIO_MERCADOPAGO, arenaId, usuarioId, "MercadoPago_CreateCardToken", reqJson, errBody, startTime, LocalDateTime.now(), ex.getStatusCode().value(), "FAILED");
+            auditService.logExternalCall(IntegrationAuditService.SERVICIO_MERCADOPAGO, arenaId, usuarioId, "MercadoPago_CreateCardToken", auditReqJson, errBody, startTime, LocalDateTime.now(), ex.getStatusCode().value(), "FAILED");
             throw new MercadoPagoApiException("MP_CARD_TOKEN_ERROR", "Error creando token de tarjeta en Mercado Pago: " + errBody, ex);
         } catch (Exception ex) {
             throw new MercadoPagoApiException("MP_CARD_TOKEN_EXCEPTION", "Excepción creando token de tarjeta: " + ex.getMessage(), ex);
         }
+    }
+
+    private String buildMaskedCardTokenAuditJson(MpCardTokenRequest request) throws Exception {
+        if (request == null) {
+            return "";
+        }
+        String maskedPan = null;
+        if (request.getCardNumber() != null && !request.getCardNumber().isBlank()) {
+            String digits = request.getCardNumber().replaceAll("\\D", "");
+            maskedPan = digits.length() >= 4
+                    ? "************" + digits.substring(digits.length() - 4)
+                    : "****";
+        }
+        MpCardTokenRequest sanitized = MpCardTokenRequest.builder()
+                .cardNumber(maskedPan)
+                .cardholder(request.getCardholder())
+                .expirationMonth(request.getExpirationMonth())
+                .expirationYear(request.getExpirationYear())
+                .securityCode(request.getSecurityCode() != null ? "***" : null)
+                .build();
+        return objectMapper.writeValueAsString(sanitized);
     }
 }
 

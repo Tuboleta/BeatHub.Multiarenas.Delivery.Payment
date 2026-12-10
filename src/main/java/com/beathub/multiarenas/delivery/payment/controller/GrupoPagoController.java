@@ -135,7 +135,7 @@ public class GrupoPagoController {
     @Operation(summary = "Dividir cuotas equitativamente entre los integrantes (Sólo líder)")
     public ResponseEntity<ApiResponse<GrupoPagoResponse>> recalcularCuotas(
             @PathVariable Long id,
-            @RequestBody(required = false) RecalcularCuotasRequest request,
+            @Valid @RequestBody(required = false) RecalcularCuotasRequest request,
             HttpServletRequest httpRequest
     ) {
         Long currentUsuarioId = resolveUsuarioId(httpRequest);

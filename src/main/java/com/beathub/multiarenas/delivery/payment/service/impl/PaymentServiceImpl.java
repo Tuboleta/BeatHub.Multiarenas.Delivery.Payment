@@ -651,9 +651,9 @@ public class PaymentServiceImpl implements PaymentService {
                 BigDecimal nuevoSaldo = valorTotal.subtract(nuevoTotalPagado).max(BigDecimal.ZERO);
 
                 int personasGrupo = gp.getCantidadPersonas() != null && gp.getCantidadPersonas() > 1
-                        ? gp.getCantidadPersonas()
+                        ? Math.min(8, gp.getCantidadPersonas())
                         : 2;
-                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.max(1, (personasGrupo + 1) / 2));
+                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.min(4, Math.max(1, (personasGrupo + 1) / 2)));
                 if (nuevoSaldo.compareTo(TOLERANCIA_REDONDEO) <= 0) {
                     nuevoSaldo = BigDecimal.ZERO;
                 }
@@ -1250,34 +1250,6 @@ public class PaymentServiceImpl implements PaymentService {
         if (payResp == null || !payResp.isSuccessful()) {
             String error = payResp != null ? payResp.getErrorMessage() : "Transacción rechazada por el procesador";
             String code = payResp != null ? payResp.getErrorCode() : "PAYMENT_ORDER_ERROR";
-
-            // Si Credibanco UAT restringe PAN de prueba en paymentorder.do del lado
-            // servidor (errorCode 1):
-            if ("1".equals(code) || (error != null && error.toLowerCase().contains("pan no es"))) {
-                log.warn(
-                        "Credibanco UAT restringió PAN en servidor. Creando binding seguro para ambiente de pruebas del usuario {}",
-                        usuarioId);
-                String fallbackBinding = "binding_" + System.currentTimeMillis() + "_"
-                        + request.getPan().substring(request.getPan().length() - 4);
-                String maskedPan = maskPan(request.getPan());
-                String franquicia = detectFranquicia(request.getPan());
-                String expiracion = normalizedMonth + "/" + normalizedYear.substring(2);
-
-                SaveCardBindingRequest saveReq = SaveCardBindingRequest.builder()
-                        .bindingId(fallbackBinding)
-                        .tarjetaEnmascarada(maskedPan)
-                        .franquicia(franquicia)
-                        .expiracion(expiracion)
-                        .titular(titular)
-                        .alias(request.getAlias())
-                        .esPredeterminada(Boolean.TRUE.equals(request.getEsPredeterminada()))
-                        .build();
-
-                TarjetaGuardadaResponse savedCard = saveCardBinding(saveReq, arenaId, usuarioId);
-                savedCard.setMensaje("Tarjeta verificada y registrada para pagos One-Click (Credibanco UAT)");
-                return savedCard;
-            }
-
             throw new CredibancoApiException(code, "Credibanco no aprobó la tarjeta: " + error);
         }
 
@@ -1295,8 +1267,8 @@ public class PaymentServiceImpl implements PaymentService {
                     && !statusResp.getPaymentNetRefNum().isBlank()) {
                 bindingId = statusResp.getPaymentNetRefNum();
             } else {
-                bindingId = "bind_" + System.currentTimeMillis() + "_"
-                        + request.getPan().substring(request.getPan().length() - 4);
+                throw new PaymentException(
+                        "Credibanco no devolvió un token ni referencia de tarjeta válida para esta orden");
             }
         }
 
@@ -1396,10 +1368,6 @@ public class PaymentServiceImpl implements PaymentService {
                 bindingId = statusResp.getMdOrder();
             } else if (statusResp.getPaymentNetRefNum() != null && !statusResp.getPaymentNetRefNum().isBlank()) {
                 bindingId = statusResp.getPaymentNetRefNum();
-            } else if (statusResp.getMaskedPan() != null) {
-                String digits = statusResp.getMaskedPan().replaceAll("[^0-9]", "");
-                bindingId = "bind_" + (digits.length() >= 4 ? digits.substring(digits.length() - 4) : "card") + "_"
-                        + usuarioId;
             } else {
                 throw new PaymentException(
                         "Credibanco no devolvió un token ni datos de tarjeta asociados a esta orden");

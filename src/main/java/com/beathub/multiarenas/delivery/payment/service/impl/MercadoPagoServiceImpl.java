@@ -2363,11 +2363,11 @@ public class MercadoPagoServiceImpl implements MercadoPagoService {
                 BigDecimal valorTotal = gp.getValorTotal() != null ? gp.getValorTotal() : BigDecimal.ZERO;
                 BigDecimal nuevoSaldo = valorTotal.subtract(nuevoTotalPagado).max(BigDecimal.ZERO);
 
-                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP)
+                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP, máximo 8 personas -> 4 COP)
                 int personasGrupo = gp.getCantidadPersonas() != null && gp.getCantidadPersonas() > 1
-                        ? gp.getCantidadPersonas()
+                        ? Math.min(8, gp.getCantidadPersonas())
                         : 2;
-                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.max(1, (personasGrupo + 1) / 2));
+                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.min(4, Math.max(1, (personasGrupo + 1) / 2)));
                 if (nuevoSaldo.compareTo(TOLERANCIA_REDONDEO) <= 0) {
                     nuevoSaldo = BigDecimal.ZERO;
                 }

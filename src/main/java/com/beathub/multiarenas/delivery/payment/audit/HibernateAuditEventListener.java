@@ -55,7 +55,9 @@ public class HibernateAuditEventListener implements PostInsertEventListener, Pos
     );
 
     private static final List<String> SENSITIVE_KEYWORDS = List.of(
-            "password", "secret", "token", "clave", "pin", "cvv", "apikey", "api_key"
+            "password", "secret", "token", "clave", "pin", "cvv", "apikey", "api_key",
+            "bindingid", "tarjetaid", "mpcardid", "mppaymentprofileid", "mpcustomerid",
+            "cardnumber", "card_number", "securitycode", "security_code"
     );
 
     private final ObjectMapper objectMapper;

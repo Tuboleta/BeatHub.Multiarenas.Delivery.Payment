@@ -137,12 +137,19 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
         String modalidad = normalizarModalidadDivision(request.getDivisionTipo());
         boolean esLibre = "LIBRE_PAGO".equals(modalidad);
 
-        // Determinar cantidad de personas y cuota preasignada
+        // Determinar cantidad de personas y cuota preasignada (mínimo 2, máximo 8 alineado con FrontPWA)
+        final int MAX_PERSONAS_VACA = 8;
         int numPersonas = 2; // Por defecto al menos 2 personas para dividir
-        if (request.getCantidadPersonas() != null && request.getCantidadPersonas() > 1) {
+        if (request.getCantidadPersonas() != null) {
+            if (request.getCantidadPersonas() < 2 || request.getCantidadPersonas() > MAX_PERSONAS_VACA) {
+                throw new BadRequestException("La cantidad de personas en la vaca debe estar entre 2 y " + MAX_PERSONAS_VACA + ".");
+            }
             numPersonas = request.getCantidadPersonas();
         } else if (request.getParticipantes() != null && !request.getParticipantes().isEmpty()) {
             numPersonas = Math.max(numPersonas, 1 + request.getParticipantes().size());
+            if (numPersonas > MAX_PERSONAS_VACA) {
+                throw new BadRequestException("La cantidad máxima de personas en una vaca es " + MAX_PERSONAS_VACA + ".");
+            }
         }
 
         BigDecimal cuotaPreasignada = null;
@@ -456,9 +463,9 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
             BigDecimal saldoCalculado = valorTotal.subtract(totalAprobado).max(BigDecimal.ZERO);
 
             int personasGrupo = grupoPago.getCantidadPersonas() != null && grupoPago.getCantidadPersonas() > 1
-                    ? grupoPago.getCantidadPersonas()
+                    ? Math.min(8, grupoPago.getCantidadPersonas())
                     : 2;
-            BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.max(1, (personasGrupo + 1) / 2));
+            BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.min(4, Math.max(1, (personasGrupo + 1) / 2)));
 
             if (saldoCalculado.compareTo(TOLERANCIA_REDONDEO) <= 0 && totalAprobado.compareTo(BigDecimal.ZERO) > 0) {
                 if (grupoPago.getEstadoId() == null || grupoPago.getEstadoId() != 2
@@ -671,9 +678,15 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
             throw new BadRequestException("No hay participantes activos en el grupo.");
         }
 
+        final int MAX_PERSONAS_VACA = 8;
+        if (request != null && request.getCantidadPersonas() != null
+                && (request.getCantidadPersonas() < 2 || request.getCantidadPersonas() > MAX_PERSONAS_VACA)) {
+            throw new BadRequestException("La cantidad de personas en la vaca debe estar entre 2 y " + MAX_PERSONAS_VACA + ".");
+        }
+
         int cantidad = (request != null && request.getCantidadPersonas() != null && request.getCantidadPersonas() > 0)
                 ? request.getCantidadPersonas()
-                : participantesActivos.size();
+                : Math.min(MAX_PERSONAS_VACA, participantesActivos.size());
 
         BigDecimal cuota = grupoPago.getValorTotal().divide(BigDecimal.valueOf(cantidad), 0, RoundingMode.HALF_UP).setScale(2);
         BigDecimal porc = BigDecimal.valueOf(100.0).divide(BigDecimal.valueOf(cantidad), 2, RoundingMode.HALF_UP);

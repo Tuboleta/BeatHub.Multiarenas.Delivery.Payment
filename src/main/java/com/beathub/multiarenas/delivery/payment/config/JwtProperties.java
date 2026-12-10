@@ -14,6 +14,7 @@ import java.util.Locale;
 public class JwtProperties {
 
     private static final int MIN_SECRET_BYTES = 32;
+    private static final String KNOWN_SAMPLE_SECRET = "404e635266556a586e3272357538782f413f4428472b4b6250645367566b5970";
 
     private String secretKey;
     private long expirationMs = 86400000L;
@@ -28,7 +29,8 @@ public class JwtProperties {
         String trimmed = secretKey.trim();
         String lower = trimmed.toLowerCase(Locale.ROOT);
         if (trimmed.startsWith("${") || lower.contains("your_jwt_secret") || lower.contains("changeme")
-                || lower.contains("change_me") || lower.contains("replace_me")) {
+                || lower.contains("change_me") || lower.contains("replace_me")
+                || lower.equals(KNOWN_SAMPLE_SECRET)) {
             throw new IllegalStateException(
                     "JWT_SECRET (security.jwt.secret-key) contiene un valor de ejemplo o placeholder no permitido.");
         }

@@ -344,7 +344,16 @@ public class MpOrderResponse {
 
     public PaymentResponse getFirstPayment() {
         if (transactions != null && transactions.getPayments() != null && !transactions.getPayments().isEmpty()) {
-            return transactions.getPayments().get(0);
+            List<PaymentResponse> payments = transactions.getPayments();
+            for (PaymentResponse p : payments) {
+                if (p != null && p.getStatus() != null) {
+                    String st = p.getStatus().trim().toLowerCase();
+                    if ("approved".equals(st) || "processed".equals(st) || "accredited".equals(st)) {
+                        return p;
+                    }
+                }
+            }
+            return payments.get(payments.size() - 1);
         }
         return null;
     }

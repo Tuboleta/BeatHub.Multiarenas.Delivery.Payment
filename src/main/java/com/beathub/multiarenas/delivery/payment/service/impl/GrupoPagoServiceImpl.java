@@ -137,18 +137,25 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
         String modalidad = normalizarModalidadDivision(request.getDivisionTipo());
         boolean esLibre = "LIBRE_PAGO".equals(modalidad);
 
-        // Determinar cantidad de personas y cuota preasignada
+        // Determinar cantidad de personas y cuota preasignada (mínimo 2, máximo 8 alineado con FrontPWA)
+        final int MAX_PERSONAS_VACA = 8;
         int numPersonas = 2; // Por defecto al menos 2 personas para dividir
-        if (request.getCantidadPersonas() != null && request.getCantidadPersonas() > 1) {
+        if (request.getCantidadPersonas() != null) {
+            if (request.getCantidadPersonas() < 2 || request.getCantidadPersonas() > MAX_PERSONAS_VACA) {
+                throw new BadRequestException("La cantidad de personas en la vaca debe estar entre 2 y " + MAX_PERSONAS_VACA + ".");
+            }
             numPersonas = request.getCantidadPersonas();
         } else if (request.getParticipantes() != null && !request.getParticipantes().isEmpty()) {
             numPersonas = Math.max(numPersonas, 1 + request.getParticipantes().size());
+            if (numPersonas > MAX_PERSONAS_VACA) {
+                throw new BadRequestException("La cantidad máxima de personas en una vaca es " + MAX_PERSONAS_VACA + ".");
+            }
         }
 
         BigDecimal cuotaPreasignada = null;
         BigDecimal porcentajePreasignado = null;
         if (!esLibre) {
-            cuotaPreasignada = valorTotal.divide(BigDecimal.valueOf(numPersonas), 2, RoundingMode.HALF_UP);
+            cuotaPreasignada = valorTotal.divide(BigDecimal.valueOf(numPersonas), 0, RoundingMode.HALF_UP).setScale(2);
             porcentajePreasignado = BigDecimal.valueOf(100.0).divide(BigDecimal.valueOf(numPersonas), 2, RoundingMode.HALF_UP);
         }
 
@@ -374,11 +381,21 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
                 }
             }
 
+            LocalDateTime retryCutoff = LocalDateTime.now().minusMinutes(60);
             for (PedidoPago p : pagos) {
-                if (p.getEstadoId() != null
-                        && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1)) {
-                    log.info("[GrupoPago] Sincronizando transacción pendiente #{} para grupo {} (pedido #{})",
-                            p.getId(), grupoPago.getCodigoUnico(), grupoPago.getPedidoId());
+                boolean esIniciado = p.getEstadoId() != null
+                        && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1);
+                // En Mercado Pago Checkout Pro, tras un rechazo con tarjeta (ej. cc_rejected_other_reason),
+                // el usuario puede pagar inmediatamente con otra tarjeta sobre la misma orden/referencia.
+                boolean esRechazadoRecienteMp = p.getEstadoId() != null
+                        && (p.getEstadoId() == PedidoPago.ESTADO_RECHAZADO || p.getEstadoId() == 3)
+                        && (Integer.valueOf(com.beathub.multiarenas.delivery.payment.service.IntegrationAuditService.SERVICIO_MERCADOPAGO)
+                                .equals(p.getPasarelaId()) || p.getMpOrderId() != null)
+                        && (p.getCreacionFecha() == null || !p.getCreacionFecha().isBefore(retryCutoff));
+
+                if (esIniciado || esRechazadoRecienteMp) {
+                    log.info("[GrupoPago] Sincronizando transacción #{} (estado={}) para grupo {} (pedido #{})",
+                            p.getId(), p.getEstadoId(), grupoPago.getCodigoUnico(), grupoPago.getPedidoId());
                     try {
                         paymentService.queryPaymentStatus(p.getId(), p.getArenaId(), p.getUsuarioId());
                     } catch (Exception ex) {
@@ -387,7 +404,7 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
                 }
             }
 
-            // Evaluar si la suma de pagos aprobados ya cubre la totalidad del pedido (tolerancia por redondeo COP: <= $1.00)
+            // Reconciliar participantes y totales del grupo contra los pagos aprobados en BD (soporta parciales y concurrencia)
             List<PedidoPago> pagosActualizados = new ArrayList<>(
                     pedidoPagoRepository.findByGrupoPagoUsuario_GrupoPago_Id(grupoPago.getId()));
             if (grupoPago.getPedidoId() != null) {
@@ -399,8 +416,45 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
                 }
             }
 
-            BigDecimal totalAprobado = pagosActualizados.stream()
-                    .filter(p -> p.getEstadoId() != null && p.getEstadoId() == PedidoPago.ESTADO_APROBADO)
+            List<PedidoPago> pagosAprobados = pagosActualizados.stream()
+                    .filter(p -> p.getEstadoId() != null
+                            && (p.getEstadoId() == PedidoPago.ESTADO_APROBADO || p.getEstadoId() == 2))
+                    .collect(Collectors.toList());
+
+            // Reconciliar montoPagado y estadoId de cada participante si sus pagos aprobados difieren
+            Map<Long, BigDecimal> pagadoPorGpuId = new HashMap<>();
+            for (PedidoPago pp : pagosAprobados) {
+                if (pp.getGrupoPagoUsuario() != null && pp.getGrupoPagoUsuario().getId() != null && pp.getMonto() != null) {
+                    pagadoPorGpuId.merge(pp.getGrupoPagoUsuario().getId(), pp.getMonto(), BigDecimal::add);
+                }
+            }
+            if (!pagadoPorGpuId.isEmpty()) {
+                BigDecimal TOLERANCIA_CUOTA = new BigDecimal("1.00");
+                List<GrupoPagoUsuario> participantes = grupoPagoUsuarioRepository.findByGrupoPagoId(grupoPago.getId());
+                for (GrupoPagoUsuario gpu : participantes) {
+                    BigDecimal pagadoReal = pagadoPorGpuId.getOrDefault(gpu.getId(), BigDecimal.ZERO);
+                    BigDecimal pagadoActual = gpu.getMontoPagado() != null ? gpu.getMontoPagado() : BigDecimal.ZERO;
+                    boolean cambioGpu = pagadoReal.compareTo(pagadoActual) > 0;
+                    if (cambioGpu) {
+                        gpu.setMontoPagado(pagadoReal);
+                    }
+                    if (gpu.getMontoAsignado() != null
+                            && gpu.getMontoAsignado().subtract(pagadoReal.max(pagadoActual)).compareTo(TOLERANCIA_CUOTA) <= 0
+                            && !Integer.valueOf(2).equals(gpu.getEstadoId())) {
+                        gpu.setEstadoId(2);
+                        cambioGpu = true;
+                    } else if (pagadoReal.compareTo(BigDecimal.ZERO) > 0 && gpu.getMontoAsignado() == null
+                            && !Integer.valueOf(2).equals(gpu.getEstadoId())) {
+                        gpu.setEstadoId(2);
+                        cambioGpu = true;
+                    }
+                    if (cambioGpu) {
+                        grupoPagoUsuarioRepository.save(gpu);
+                    }
+                }
+            }
+
+            BigDecimal totalAprobado = pagosAprobados.stream()
                     .map(PedidoPago::getMonto)
                     .filter(Objects::nonNull)
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -408,9 +462,15 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
             BigDecimal valorTotal = grupoPago.getValorTotal() != null ? grupoPago.getValorTotal() : BigDecimal.ZERO;
             BigDecimal saldoCalculado = valorTotal.subtract(totalAprobado).max(BigDecimal.ZERO);
 
-            BigDecimal TOLERANCIA_REDONDEO = new BigDecimal("1.00");
+            int personasGrupo = grupoPago.getCantidadPersonas() != null && grupoPago.getCantidadPersonas() > 1
+                    ? Math.min(8, grupoPago.getCantidadPersonas())
+                    : 2;
+            BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.min(4, Math.max(1, (personasGrupo + 1) / 2)));
+
             if (saldoCalculado.compareTo(TOLERANCIA_REDONDEO) <= 0 && totalAprobado.compareTo(BigDecimal.ZERO) > 0) {
-                if (grupoPago.getEstadoId() == null || grupoPago.getEstadoId() != 2) {
+                if (grupoPago.getEstadoId() == null || grupoPago.getEstadoId() != 2
+                        || grupoPago.getTotalPagado() == null
+                        || grupoPago.getTotalPagado().compareTo(totalAprobado) != 0) {
                     log.info("[GrupoPago] Sincronización detectó vaca {} completamente pagada (Total: {}, Aprobado: {}). Actualizando a COMPLETADO.",
                             grupoPago.getCodigoUnico(), valorTotal, totalAprobado);
                     grupoPago.setTotalPagado(totalAprobado);
@@ -428,6 +488,16 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
                                     grupoPago.getCodigoUnico(), ex.getMessage());
                         }
                     }
+                }
+            } else if (totalAprobado.compareTo(BigDecimal.ZERO) > 0) {
+                BigDecimal totalGuardado = grupoPago.getTotalPagado() != null ? grupoPago.getTotalPagado() : BigDecimal.ZERO;
+                BigDecimal saldoGuardado = grupoPago.getSaldoPendiente() != null ? grupoPago.getSaldoPendiente() : valorTotal;
+                if (totalGuardado.compareTo(totalAprobado) != 0 || saldoGuardado.compareTo(saldoCalculado) != 0) {
+                    log.info("[GrupoPago] Reconciliando recaudo parcial de vaca {}: totalPagado {} -> {}, saldoPendiente {} -> {}",
+                            grupoPago.getCodigoUnico(), totalGuardado, totalAprobado, saldoGuardado, saldoCalculado);
+                    grupoPago.setTotalPagado(totalAprobado);
+                    grupoPago.setSaldoPendiente(saldoCalculado);
+                    grupoPagoRepository.save(grupoPago);
                 }
             }
         } catch (Exception ex) {
@@ -608,11 +678,17 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
             throw new BadRequestException("No hay participantes activos en el grupo.");
         }
 
+        final int MAX_PERSONAS_VACA = 8;
+        if (request != null && request.getCantidadPersonas() != null
+                && (request.getCantidadPersonas() < 2 || request.getCantidadPersonas() > MAX_PERSONAS_VACA)) {
+            throw new BadRequestException("La cantidad de personas en la vaca debe estar entre 2 y " + MAX_PERSONAS_VACA + ".");
+        }
+
         int cantidad = (request != null && request.getCantidadPersonas() != null && request.getCantidadPersonas() > 0)
                 ? request.getCantidadPersonas()
-                : participantesActivos.size();
+                : Math.min(MAX_PERSONAS_VACA, participantesActivos.size());
 
-        BigDecimal cuota = grupoPago.getValorTotal().divide(BigDecimal.valueOf(cantidad), 2, RoundingMode.HALF_UP);
+        BigDecimal cuota = grupoPago.getValorTotal().divide(BigDecimal.valueOf(cantidad), 0, RoundingMode.HALF_UP).setScale(2);
         BigDecimal porc = BigDecimal.valueOf(100.0).divide(BigDecimal.valueOf(cantidad), 2, RoundingMode.HALF_UP);
 
         for (GrupoPagoUsuario gpu : participantesActivos) {
@@ -978,6 +1054,10 @@ public class GrupoPagoServiceImpl implements GrupoPagoService {
         BigDecimal asignado = u.getMontoAsignado();
         BigDecimal pagado = u.getMontoPagado() != null ? u.getMontoPagado() : BigDecimal.ZERO;
         BigDecimal saldo = asignado != null ? asignado.subtract(pagado).max(BigDecimal.ZERO) : BigDecimal.ZERO;
+        if (Integer.valueOf(2).equals(u.getEstadoId())
+                || (saldo.compareTo(new BigDecimal("1.00")) <= 0 && pagado.compareTo(BigDecimal.ZERO) > 0)) {
+            saldo = BigDecimal.ZERO;
+        }
 
         String nombreUsuario = null;
         String email = null;

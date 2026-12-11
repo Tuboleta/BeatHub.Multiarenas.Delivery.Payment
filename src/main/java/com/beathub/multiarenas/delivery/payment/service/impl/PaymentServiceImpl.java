@@ -122,6 +122,13 @@ public class PaymentServiceImpl implements PaymentService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedido, request.getPedidoIds());
+                BigDecimal descuentoPrevio = calcularDescuentoTotalOrdering(pedido, request.getPedidoIds());
+                if (descuentoPrevio.compareTo(BigDecimal.ZERO) > 0) {
+                    valorTotalOficial = valorTotalOficial.add(descuentoPrevio).setScale(2, java.math.RoundingMode.HALF_UP);
+                    log.info("[Credibanco] Pedido #{} tenía descuento Davivienda previo ({}). Restaurando valor bruto: {}",
+                            request.getPedidoId(), descuentoPrevio, valorTotalOficial);
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn("[BU-03] Monto manipulado por el cliente ({}). Reemplazado por el valor oficial: {}",
                             request.getMonto(), valorTotalOficial);
@@ -344,17 +351,32 @@ public class PaymentServiceImpl implements PaymentService {
             throw new ResourceNotFoundException("No se encontró registro de pago para el pedido " + pedidoId);
         }
 
+        LocalDateTime retryCutoff = LocalDateTime.now().minusMinutes(60);
+        PaymentStatusResponse approvedResp = null;
         PaymentStatusResponse lastSyncedResp = null;
         for (PedidoPago p : pagos) {
-            if (p.getEstadoId() != null && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1)) {
-                if (Integer.valueOf(IntegrationAuditService.SERVICIO_MERCADOPAGO).equals(p.getPasarelaId())
-                        || (p.getMpOrderId() != null && !Integer.valueOf(IntegrationAuditService.SERVICIO_CREDIBANCO)
-                                .equals(p.getPasarelaId()))) {
-                    lastSyncedResp = mercadoPagoService.queryOrderStatus(p.getId(), arenaId, usuarioId);
-                } else {
-                    lastSyncedResp = syncAndMapPaymentStatus(p, arenaId, usuarioId);
+            boolean esIniciado = p.getEstadoId() != null
+                    && (p.getEstadoId() == PedidoPago.ESTADO_INICIADO || p.getEstadoId() == 1);
+            boolean esMp = Integer.valueOf(IntegrationAuditService.SERVICIO_MERCADOPAGO).equals(p.getPasarelaId())
+                    || (p.getMpOrderId() != null
+                            && !Integer.valueOf(IntegrationAuditService.SERVICIO_CREDIBANCO).equals(p.getPasarelaId()));
+            boolean esRechazadoRecienteMp = esMp && p.getEstadoId() != null
+                    && (p.getEstadoId() == PedidoPago.ESTADO_RECHAZADO || p.getEstadoId() == 3)
+                    && (p.getCreacionFecha() == null || !p.getCreacionFecha().isBefore(retryCutoff));
+
+            if (esIniciado || esRechazadoRecienteMp) {
+                PaymentStatusResponse resp = esMp
+                        ? mercadoPagoService.queryOrderStatus(p.getId(), arenaId, usuarioId)
+                        : syncAndMapPaymentStatus(p, arenaId, usuarioId);
+                lastSyncedResp = resp;
+                if (resp != null && (Integer.valueOf(PedidoPago.ESTADO_APROBADO).equals(resp.getEstadoId())
+                        || Integer.valueOf(2).equals(resp.getEstadoId()))) {
+                    approvedResp = resp;
                 }
             }
+        }
+        if (approvedResp != null) {
+            return approvedResp;
         }
         if (lastSyncedResp != null) {
             return lastSyncedResp;
@@ -612,7 +634,9 @@ public class PaymentServiceImpl implements PaymentService {
             BigDecimal pagadoPrevio = gpu.getMontoPagado() != null ? gpu.getMontoPagado() : BigDecimal.ZERO;
             gpu.setMontoPagado(pagadoPrevio.add(pedidoPago.getMonto()));
 
-            if (gpu.getMontoAsignado() != null && gpu.getMontoPagado().compareTo(gpu.getMontoAsignado()) >= 0) {
+            BigDecimal TOLERANCIA_CUOTA = new BigDecimal("1.00");
+            if (gpu.getMontoAsignado() != null
+                    && gpu.getMontoAsignado().subtract(gpu.getMontoPagado()).compareTo(TOLERANCIA_CUOTA) <= 0) {
                 gpu.setEstadoId(2); // 2: Pagado
             }
             grupoPagoUsuarioRepository.save(gpu);
@@ -626,8 +650,10 @@ public class PaymentServiceImpl implements PaymentService {
                 BigDecimal valorTotal = gp.getValorTotal() != null ? gp.getValorTotal() : BigDecimal.ZERO;
                 BigDecimal nuevoSaldo = valorTotal.subtract(nuevoTotalPagado).max(BigDecimal.ZERO);
 
-                // Tolerancia para centavos o pesos residuales por redondeo de cuotas (COP: <= $1.00)
-                BigDecimal TOLERANCIA_REDONDEO = new BigDecimal("1.00");
+                int personasGrupo = gp.getCantidadPersonas() != null && gp.getCantidadPersonas() > 1
+                        ? Math.min(8, gp.getCantidadPersonas())
+                        : 2;
+                BigDecimal TOLERANCIA_REDONDEO = BigDecimal.valueOf(Math.min(4, Math.max(1, (personasGrupo + 1) / 2)));
                 if (nuevoSaldo.compareTo(TOLERANCIA_REDONDEO) <= 0) {
                     nuevoSaldo = BigDecimal.ZERO;
                 }
@@ -911,6 +937,13 @@ public class PaymentServiceImpl implements PaymentService {
                     throw new PaymentException("El pedido no pertenece al usuario autenticado");
                 }
                 BigDecimal valorTotalOficial = calcularValorTotalOficial(pedido, request.getPedidoIds());
+                BigDecimal descuentoPrevio = calcularDescuentoTotalOrdering(pedido, request.getPedidoIds());
+                if (descuentoPrevio.compareTo(BigDecimal.ZERO) > 0) {
+                    valorTotalOficial = valorTotalOficial.add(descuentoPrevio).setScale(2, java.math.RoundingMode.HALF_UP);
+                    log.info("[Credibanco] Pedido #{} tenía descuento Davivienda previo ({}). Restaurando valor bruto: {}",
+                            request.getPedidoId(), descuentoPrevio, valorTotalOficial);
+                    orderingClient.syncDaviviendaDiscount(request.getPedidoId(), false, null);
+                }
                 if (request.getMonto() != null && request.getMonto().compareTo(valorTotalOficial) != 0) {
                     log.warn(
                             "[BU-03] Monto manipulado por el cliente en Credibanco payWithToken ({}). Reemplazado por oficial: {}",
@@ -1217,34 +1250,6 @@ public class PaymentServiceImpl implements PaymentService {
         if (payResp == null || !payResp.isSuccessful()) {
             String error = payResp != null ? payResp.getErrorMessage() : "Transacción rechazada por el procesador";
             String code = payResp != null ? payResp.getErrorCode() : "PAYMENT_ORDER_ERROR";
-
-            // Si Credibanco UAT restringe PAN de prueba en paymentorder.do del lado
-            // servidor (errorCode 1):
-            if ("1".equals(code) || (error != null && error.toLowerCase().contains("pan no es"))) {
-                log.warn(
-                        "Credibanco UAT restringió PAN en servidor. Creando binding seguro para ambiente de pruebas del usuario {}",
-                        usuarioId);
-                String fallbackBinding = "binding_" + System.currentTimeMillis() + "_"
-                        + request.getPan().substring(request.getPan().length() - 4);
-                String maskedPan = maskPan(request.getPan());
-                String franquicia = detectFranquicia(request.getPan());
-                String expiracion = normalizedMonth + "/" + normalizedYear.substring(2);
-
-                SaveCardBindingRequest saveReq = SaveCardBindingRequest.builder()
-                        .bindingId(fallbackBinding)
-                        .tarjetaEnmascarada(maskedPan)
-                        .franquicia(franquicia)
-                        .expiracion(expiracion)
-                        .titular(titular)
-                        .alias(request.getAlias())
-                        .esPredeterminada(Boolean.TRUE.equals(request.getEsPredeterminada()))
-                        .build();
-
-                TarjetaGuardadaResponse savedCard = saveCardBinding(saveReq, arenaId, usuarioId);
-                savedCard.setMensaje("Tarjeta verificada y registrada para pagos One-Click (Credibanco UAT)");
-                return savedCard;
-            }
-
             throw new CredibancoApiException(code, "Credibanco no aprobó la tarjeta: " + error);
         }
 
@@ -1262,8 +1267,8 @@ public class PaymentServiceImpl implements PaymentService {
                     && !statusResp.getPaymentNetRefNum().isBlank()) {
                 bindingId = statusResp.getPaymentNetRefNum();
             } else {
-                bindingId = "bind_" + System.currentTimeMillis() + "_"
-                        + request.getPan().substring(request.getPan().length() - 4);
+                throw new PaymentException(
+                        "Credibanco no devolvió un token ni referencia de tarjeta válida para esta orden");
             }
         }
 
@@ -1363,10 +1368,6 @@ public class PaymentServiceImpl implements PaymentService {
                 bindingId = statusResp.getMdOrder();
             } else if (statusResp.getPaymentNetRefNum() != null && !statusResp.getPaymentNetRefNum().isBlank()) {
                 bindingId = statusResp.getPaymentNetRefNum();
-            } else if (statusResp.getMaskedPan() != null) {
-                String digits = statusResp.getMaskedPan().replaceAll("[^0-9]", "");
-                bindingId = "bind_" + (digits.length() >= 4 ? digits.substring(digits.length() - 4) : "card") + "_"
-                        + usuarioId;
             } else {
                 throw new PaymentException(
                         "Credibanco no devolvió un token ni datos de tarjeta asociados a esta orden");
@@ -1891,6 +1892,40 @@ public class PaymentServiceImpl implements PaymentService {
                 }
             }
         }
-        return total;
+                return total;
+    }
+
+    private BigDecimal calcularDescuentoTotalOrdering(
+            com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse pedido, List<Long> pedidoIds) {
+        if (pedido == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal descuento = pedido.getDescuentoTotal() != null ? pedido.getDescuentoTotal() : BigDecimal.ZERO;
+        if (pedido.getSubpedidos() != null && !pedido.getSubpedidos().isEmpty()) {
+            for (com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse sub : pedido
+                    .getSubpedidos()) {
+                if (sub.getDescuentoTotal() != null && sub.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                    descuento = descuento.add(sub.getDescuentoTotal());
+                }
+            }
+        } else if (pedidoIds != null && !pedidoIds.isEmpty()) {
+            for (Long otroPedidoId : pedidoIds) {
+                if (otroPedidoId != null && !otroPedidoId.equals(pedido.getId())) {
+                    try {
+                        com.beathub.multiarenas.delivery.payment.client.dto.PedidoClientResponse otro = orderingClient
+                                .getPedido(otroPedidoId, null).orElse(null);
+                        if (otro != null && otro.getDescuentoTotal() != null
+                                && Objects.equals(otro.getUsuarioId(), pedido.getUsuarioId())
+                                && otro.getDescuentoTotal().compareTo(BigDecimal.ZERO) > 0) {
+                            descuento = descuento.add(otro.getDescuentoTotal());
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[BU-03] No se pudo consultar descuento de pedido hermano #{}: {}",
+                                otroPedidoId, ex.getMessage());
+                    }
+                }
+            }
+        }
+        return descuento;
     }
 }

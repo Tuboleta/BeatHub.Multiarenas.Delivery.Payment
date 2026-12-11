@@ -496,4 +496,132 @@ class GrupoPagoServiceTest {
         assertEquals(2, response.getPedidoIds().size());
         assertTrue(response.getPedidoIds().contains(502L));
     }
+
+    @Test
+    @DisplayName("Debe calcular cuota entera en COP al dividir entre 3 personas sin centavos residuales")
+    void crearGrupo_DivisionNoExacta_RedondeaCuotaEnteraCop() {
+        CrearGrupoPagoRequest request = CrearGrupoPagoRequest.builder()
+                .pedidoId(547L)
+                .nombre("GRP-B83F31")
+                .divisionTipo("POR_PARTES_IGUALES")
+                .cantidadPersonas(3)
+                .build();
+
+        PedidoClientResponse pedidoResponse = PedidoClientResponse.builder()
+                .id(547L)
+                .usuarioId(10L)
+                .arenaId("1")
+                .valorTotal(new BigDecimal("111670.00"))
+                .estadoId(12)
+                .build();
+
+        when(grupoPagoRepository.findByPedidoIdAndEstadoId(547L, 1)).thenReturn(Optional.empty());
+        when(orderingClient.getPedido(eq(547L), any())).thenReturn(Optional.of(pedidoResponse));
+        when(tipoGrupoPagoRepository.findById(anyInt())).thenReturn(Optional.of(tipoGrupoPago));
+        when(grupoPagoRepository.findByCodigoUnico(anyString())).thenReturn(Optional.empty());
+        when(grupoPagoRepository.save(any(GrupoPago.class))).thenAnswer(inv -> {
+            GrupoPago gp = inv.getArgument(0);
+            gp.setId(547L);
+            return gp;
+        });
+        when(grupoPagoUsuarioRepository.findByGrupoPagoId(anyLong())).thenReturn(List.of(grupoPagoUsuario));
+        when(pedidoPagoRepository.findByGrupoPagoUsuario_GrupoPago_Id(anyLong())).thenReturn(Collections.emptyList());
+
+        GrupoPagoResponse response = grupoPagoService.crearGrupo(request, "1", 10L, "mock-token");
+
+        assertEquals(new BigDecimal("37223.00"), response.getMontoPreasignado());
+    }
+
+    @Test
+    @DisplayName("Debe reconciliar recaudo parcial y completo de 3 pagos aprobados de 37223 sobre 111670")
+    void obtenerPorId_ReconciliaTresPagosAprobadosConToleranciaCop() {
+        GrupoPago gp = GrupoPago.builder()
+                .id(31L)
+                .codigoUnico("GRP-B83F31")
+                .nombre("GRP-B83F31")
+                .arenaId("1")
+                .pedidoId(547L)
+                .modalidadDivision("POR_PARTES_IGUALES")
+                .cantidadPersonas(3)
+                .montoPreasignado(new BigDecimal("37223.33"))
+                .valorTotal(new BigDecimal("111670.00"))
+                .totalPagado(BigDecimal.ZERO)
+                .saldoPendiente(new BigDecimal("111670.00"))
+                .estadoId(1)
+                .creacionUsuario(10L)
+                .build();
+
+        GrupoPagoUsuario u1 = GrupoPagoUsuario.builder().id(1L).grupoPago(gp).usuarioId(10L).montoAsignado(new BigDecimal("37223.33")).montoPagado(BigDecimal.ZERO).esLider(true).estadoId(1).build();
+        GrupoPagoUsuario u2 = GrupoPagoUsuario.builder().id(2L).grupoPago(gp).usuarioId(0L).nombreInvitado("Invitado 1").montoAsignado(new BigDecimal("37223.33")).montoPagado(BigDecimal.ZERO).esLider(false).estadoId(1).build();
+        GrupoPagoUsuario u3 = GrupoPagoUsuario.builder().id(3L).grupoPago(gp).usuarioId(0L).nombreInvitado("Invitado 2").montoAsignado(new BigDecimal("37223.33")).montoPagado(BigDecimal.ZERO).esLider(false).estadoId(1).build();
+
+        var p1 = com.beathub.multiarenas.delivery.payment.entity.PedidoPago.builder().id(11L).pedidoId(547L).grupoPagoUsuario(u1).monto(new BigDecimal("37223")).estadoId(23).build();
+        var p2 = com.beathub.multiarenas.delivery.payment.entity.PedidoPago.builder().id(12L).pedidoId(547L).grupoPagoUsuario(u2).monto(new BigDecimal("37223")).estadoId(23).build();
+        var p3 = com.beathub.multiarenas.delivery.payment.entity.PedidoPago.builder().id(13L).pedidoId(547L).grupoPagoUsuario(u3).monto(new BigDecimal("37223")).estadoId(23).build();
+
+        when(grupoPagoRepository.findById(31L)).thenReturn(Optional.of(gp));
+        when(pedidoPagoRepository.findByGrupoPagoUsuario_GrupoPago_Id(31L)).thenReturn(List.of(p1, p2, p3));
+        when(pedidoPagoRepository.findByPedidoId(547L)).thenReturn(List.of(p1, p2, p3));
+        when(grupoPagoUsuarioRepository.findByGrupoPagoId(31L)).thenReturn(List.of(u1, u2, u3));
+        when(grupoPagoUsuarioRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(grupoPagoRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        GrupoPagoResponse response = grupoPagoService.obtenerPorId(31L, 10L);
+
+        assertEquals(2, gp.getEstadoId());
+        assertEquals(BigDecimal.ZERO, gp.getSaldoPendiente());
+        assertEquals(new BigDecimal("111669"), gp.getTotalPagado());
+        assertEquals(3, response.getParticipantes().size());
+        assertEquals(2, u1.getEstadoId());
+        assertEquals(2, u2.getEstadoId());
+        assertEquals(2, u3.getEstadoId());
+        verify(orderingClient).updateOrderStatus(eq(547L), eq(2), any(), any(), eq("GRP-B83F31"), any(), eq(new BigDecimal("111670.00")), eq("Vaca"));
+    }
+
+    @Test
+    @DisplayName("obtenerPorCodigo re-sincroniza pagos Mercado Pago en estado RECHAZADO reciente por reintento con otra tarjeta")
+    void obtenerPorCodigo_ResincronizaPagoMpRechazadoReciente() {
+        GrupoPago gp = GrupoPago.builder()
+                .id(41L)
+                .codigoUnico("GRP-035E1A")
+                .nombre("PARCHE CONCIERTO")
+                .arenaId("1")
+                .pedidoId(578L)
+                .modalidadDivision("POR_PARTES_IGUALES")
+                .cantidadPersonas(3)
+                .montoPreasignado(new BigDecimal("47767.00"))
+                .valorTotal(new BigDecimal("143300.00"))
+                .totalPagado(new BigDecimal("95534.00"))
+                .saldoPendiente(new BigDecimal("47766.00"))
+                .estadoId(1)
+                .creacionUsuario(10L)
+                .build();
+
+        GrupoPagoUsuario u3 = GrupoPagoUsuario.builder()
+                .id(3L).grupoPago(gp).usuarioId(20L).montoAsignado(new BigDecimal("47767.00"))
+                .montoPagado(BigDecimal.ZERO).esLider(false).estadoId(1).build();
+
+        var pagoRechazadoReciente = com.beathub.multiarenas.delivery.payment.entity.PedidoPago.builder()
+                .id(950L)
+                .pedidoId(578L)
+                .arenaId("1")
+                .usuarioId(20L)
+                .grupoPagoUsuario(u3)
+                .pasarelaId(1)
+                .mpOrderId("ORD01TEST578")
+                .monto(new BigDecimal("47766.00"))
+                .estadoId(com.beathub.multiarenas.delivery.payment.entity.PedidoPago.ESTADO_RECHAZADO)
+                .creacionFecha(java.time.LocalDateTime.now().minusMinutes(5))
+                .build();
+
+        when(grupoPagoRepository.findByCodigoUnico("GRP-035E1A")).thenReturn(Optional.of(gp));
+        when(grupoPagoRepository.findById(41L)).thenReturn(Optional.of(gp));
+        when(pedidoPagoRepository.findByGrupoPagoUsuario_GrupoPago_Id(41L)).thenReturn(List.of(pagoRechazadoReciente));
+        when(pedidoPagoRepository.findByPedidoId(578L)).thenReturn(List.of(pagoRechazadoReciente));
+        when(grupoPagoUsuarioRepository.findByGrupoPagoId(41L)).thenReturn(List.of(u3));
+
+        grupoPagoService.obtenerPorCodigo("GRP-035E1A", 10L);
+
+        verify(paymentService).queryPaymentStatus(950L, "1", 20L);
+    }
 }
